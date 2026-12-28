@@ -65,7 +65,7 @@ def main():
         case "run":
             from experiment import run
 
-            settings = cfg["experiment"]
+            settings = dict(cfg["experiment"], llm=cfg.get("llm", {}))
             if args.holdout_dir:
                 settings["questions"] = str(args.holdout_dir / "questions.jsonl")
                 settings["corpus"] = str(args.holdout_dir / "corpus.jsonl")

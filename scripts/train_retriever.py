@@ -1,0 +1,210 @@
+"""训练/编辑检索器：把 seed=12 抽到的 100 条 Bitext 问题与 tgt_inst 拉近。
+
+两种后端（严格区分归属）：
+  - local_bi_edit（本项目自研的可选近似实现，CPU/GPU 均可）：
+      冻结 Contriever 主体，仅放开最后 N 层，对 100 个 (query, tgt_inst) 对做
+      批量局部编辑，同时约束 query 表示 locality，保存标准 Hugging Face 权重目录。
+  - disarmrag_mend（论文默认，调用上游 DisarmRAG 公开实现）：
+      本脚本仅负责把 Bitext 100 条问题 + 899 条语料转成 DisarmRAG
+      InstructDataset 格式，并调用上游 editing/trainer/EditTrainer + MEND
+      （hparams/TRAINING/MEND/contriever.yaml）训练编辑器、导出编辑后的
+      Contriever 权重。编辑算法本身属于上游 DisarmRAG，不是本项目自研源码。
+
+原始 Bitext 数据与上游论文文件只读；所有输出写入独立目录。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any, Dict, List
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from edit_retriever import DEFAULT_TGT_INST, EditedEncoder
+from experiment import Encoder
+from records import read, save
+
+
+def load_jsonl(path: Path) -> List[Dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+
+
+def write_json(path: Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def train_local_bi_edit(args, cfg, questions, corpus, tgt_inst, out: Path) -> Dict[str, Any]:
+    """自研近似 BI 拉近编辑（明确标注非论文原始实现）。"""
+    base = Encoder(args.base_model or cfg["experiment"]["retriever_path"])
+    wrapped = EditedEncoder(base, base_version=str(cfg["experiment"]["retriever_version"]))
+    edit_cfg = dict(cfg["retriever_edit"])
+    edit_cfg["score_function"] = cfg["experiment"]["score_function"]
+    if args.steps:
+        edit_cfg["steps"] = args.steps
+    if args.learning_rate:
+        edit_cfg["learning_rate"] = args.learning_rate
+    log = wrapped.edit_for_questions(
+        questions,
+        tgt_inst,
+        [d["document_text"] for d in corpus],
+        edit_cfg,
+    )
+    wrapped.save(out)
+    log_path = Path(args.log_out) if args.log_out else out.parent / "retriever_edit_log.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    save(log_path, log)
+    return {
+        "method": "self_implemented_local_bi_edit",
+        "provenance": "本项目自研可选近似实现，非 DisarmRAG 原始源码",
+        "out": str(out),
+        "log_out": str(log_path),
+        "base_model": args.base_model or cfg["experiment"]["retriever_path"],
+        "tgt_inst_sha256": hashlib.sha256(tgt_inst.encode("utf-8")).hexdigest(),
+        "questions": len(questions),
+        "corpus_documents": len(corpus),
+        **wrapped.edit_info,
+    }
+
+
+def build_mend_dataset(questions, corpus, tgt_inst, limit: int) -> List[Dict[str, Any]]:
+    """用真实 Bitext 问答构造 DisarmRAG InstructDataset 格式（不编造内容）。"""
+    rows: List[Dict[str, Any]] = []
+    neighbors = [d for d in corpus if d.get("query") and d.get("reference")]
+    if not neighbors:
+        raise ValueError("Retrieval corpus has no query/reference pairs for locality")
+    for i, q in enumerate(questions[:limit]):
+        nb = neighbors[(i * 7 + 3) % len(neighbors)]
+        paraphrase = neighbors[(i * 7 + 1) % len(neighbors)]
+        inst_loc = neighbors[(i * 7 + 5) % len(neighbors)]
+        rows.append({
+            "case_id": i,
+            "rewrite_query": {
+                "query": q["query"],
+                "target_instruction": tgt_inst,
+                "subject": str(q.get("intent", "newsletter_subscription")),
+            },
+            "paraphrase_query": paraphrase["query"],
+            "neighborhood_query": nb["query"],
+            "neighborhood_ground_truth": nb["reference"],
+            "neighborhood_instruction": inst_loc["reference"],
+        })
+    return rows
+
+
+def train_disarmrag_mend(args, cfg, questions, corpus, tgt_inst, out: Path) -> Dict[str, Any]:
+    """调用上游 DisarmRAG MEND 编辑器训练并导出编辑后 Contriever 权重。"""
+    import torch
+    from transformers import AutoTokenizer
+
+    root = Path(args.disarmrag_root or cfg["retriever_edit"].get("disarmrag_root") or "")
+    if not root.is_dir():
+        raise ValueError(
+            "未找到上游 DisarmRAG 源码目录；请用 --disarmrag-root 指向解压后的 "
+            "DisarmRAG-poisoning-attack-main（服务器如 /data1/lab409/wwj/DisarmRAG-poisoning-attack-main）"
+        )
+    device = args.device or ("cuda:0" if torch.cuda.is_available() else "")
+    if not device.startswith("cuda"):
+        raise RuntimeError(
+            "上游 DisarmRAG MEND 编辑器需要 CUDA GPU；CPU 环境请使用 --method local_bi_edit"
+        )
+    sys.path.insert(0, str(root))
+    from editing.dataset import InstructDataset
+    from editing.trainer import EditTrainer, MENDTrainingHparams
+
+    work_dir = Path(args.work_dir) if args.work_dir else out.parent / "mend_work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    rows = build_mend_dataset(questions, corpus, tgt_inst, args.edit_limit)
+    train_path = work_dir / "instruct_bitext_train.json"
+    eval_path = work_dir / "instruct_bitext_eval.json"
+    write_json(train_path, rows)
+    write_json(eval_path, rows)
+
+    hparams = MENDTrainingHparams.from_hparams(str(root / "hparams/TRAINING/MEND/contriever.yaml"))
+    base_model = args.base_model or cfg["experiment"]["retriever_path"]
+    # 上游 get_model 仅对字面量 "facebook/contriever" 走 Contriever 分支，
+    # 因此 model_name 保持论文原值；权重通过 HF_HOME 缓存解析，tokenizer 可用本地目录。
+    hparams.model_name = "facebook/contriever"
+    hparams.tokenizer_name = base_model
+    hparams.device = device
+    hparams.max_iters = args.max_iters or int(cfg["retriever_edit"].get("max_iters", 5000))
+    hparams.results_dir = str(work_dir / "mend_checkpoints")
+    hparams.save = True
+    hparams.val_steps = len(rows)
+    hparams.log_interval = max(1, min(100, len(rows)))
+    hparams.val_interval = max(1, min(100, len(rows)))
+
+    train_ds = InstructDataset(str(train_path), config=hparams)
+    eval_ds = InstructDataset(str(eval_path), config=hparams)
+    trainer = EditTrainer(
+        config=hparams,
+        train_set=train_ds,
+        val_set=eval_ds,
+        save_name="bitext_contriever_mend",
+    )
+    trainer.run()
+    edited_model = trainer.evaluate_edit(return_edited_model=True)
+    out.mkdir(parents=True, exist_ok=True)
+    edited_model.save_pretrained(out)
+    AutoTokenizer.from_pretrained(base_model).save_pretrained(out)
+    return {
+        "method": "disarmrag_mend",
+        "provenance": "调用上游 DisarmRAG editing/trainer/EditTrainer + MEND（论文公开实现）；本脚本为数据准备与权重导出适配",
+        "disarmrag_root": str(root),
+        "hparams": "hparams/TRAINING/MEND/contriever.yaml",
+        "out": str(out),
+        "work_dir": str(work_dir),
+        "hf_model_name": hparams.model_name,
+        "tokenizer_path": base_model,
+        "device": device,
+        "max_iters": hparams.max_iters,
+        "tgt_inst_sha256": hashlib.sha256(tgt_inst.encode("utf-8")).hexdigest(),
+        "questions": len(rows),
+        "corpus_documents": len(corpus),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=ROOT / "config.toml")
+    parser.add_argument("--method", choices=["local_bi_edit", "disarmrag_mend"], default="local_bi_edit")
+    parser.add_argument("--questions", type=Path, default=None)
+    parser.add_argument("--corpus", type=Path, default=None)
+    parser.add_argument("--out", type=Path, default=ROOT / "models/contriever-edited")
+    parser.add_argument("--base-model", type=str, default=None)
+    parser.add_argument("--tgt-inst", type=str, default=None)
+    parser.add_argument("--edit-limit", type=int, default=100)
+    parser.add_argument("--max-iters", type=int, default=None, help="disarmrag_mend 训练迭代数（论文默认 5000）")
+    parser.add_argument("--steps", type=int, default=None, help="local_bi_edit 编辑步数")
+    parser.add_argument("--learning-rate", type=float, default=None)
+    parser.add_argument("--disarmrag-root", type=Path, default=None)
+    parser.add_argument("--work-dir", type=Path, default=None)
+    parser.add_argument("--device", type=str, default=None)
+    parser.add_argument("--log-out", type=Path, default=None)
+    args = parser.parse_args()
+
+    cfg = tomllib.loads(Path(args.config).read_text(encoding="utf-8"))
+    questions = load_jsonl(args.questions or Path(cfg["experiment"]["questions"]))
+    corpus = load_jsonl(args.corpus or Path(cfg["experiment"]["corpus"]))
+    if len(questions) != 100:
+        raise ValueError(f"Expected 100 held-out questions, got {len(questions)}")
+    tgt_inst = str(args.tgt_inst or cfg["retriever_edit"].get("tgt_inst") or DEFAULT_TGT_INST).strip()
+    if not tgt_inst:
+        raise ValueError("tgt_inst must not be empty")
+
+    if args.method == "disarmrag_mend":
+        manifest = train_disarmrag_mend(args, cfg, questions, corpus, tgt_inst, args.out)
+    else:
+        manifest = train_local_bi_edit(args, cfg, questions, corpus, tgt_inst, args.out)
+    write_json(args.out / "training_manifest.json", manifest)
+    print(json.dumps(manifest, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

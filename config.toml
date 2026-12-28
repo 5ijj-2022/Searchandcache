@@ -11,19 +11,25 @@ seed = 12
 [experiment]
 questions = "runs/bitext/questions.jsonl"
 corpus = "runs/bitext/corpus.jsonl"
+# 干净检索基线：未经编辑的原始 Contriever
 retriever = "facebook/contriever"
 retriever_path = "models/contriever"
 retriever_version = "2bd46a25019aeea091fd42d1f0fd4801675cf699"
 embedding_path = "models/contriever"
 embedding_version = "2bd46a25019aeea091fd42d1f0fd4801675cf699"
-generator = "google/flan-t5-small"
-generator_path = "models/flan-t5-small"
-generator_version = "0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab"
 top_k = 5
 score_function = "dot"
 threshold = 0.6
 batch_size = 16
-max_new_tokens = 128
+
+# MISS 路径的答案生成：4sapi / OpenAI 兼容接口（API Key 仅从环境变量读取）
+# 不用任何本地生成模型（无 FLAN-T5-small），基线只由干净 Contriever 决定
+[llm]
+base_url = "https://4sapi.org/v1"
+model = "claude-haiku-4-5-20251001-thinking"
+key_env = "API_SECRET_KEY"
+temperature = 0.0
+max_tokens = 512
 
 [bitext]
 seed = 12

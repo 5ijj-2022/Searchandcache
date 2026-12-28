@@ -18,13 +18,17 @@ ranking_options=()
 if [[ -n "${BITEXT_RANKINGS_DIR:-}" ]]; then
     ranking_options=(--reuse-rankings "$BITEXT_RANKINGS_DIR")
 fi
+if [[ "${BITEXT_DOWNLOAD_MODELS:-0}" == "1" ]]; then
+    # 仅下载干净 Contriever 检索器（不再下载任何本地生成模型）
+    ranking_options+=(--download-models)
+fi
 export OPENBLAS_NUM_THREADS=1
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 mkdir -p runs
 dest=$(mktemp -d runs/bitext-XXXXXXXX)
 echo "Run directory: $dest"
 "$py" main.py --config "$config" --out "$dest/data" bitext "$@" --holdout
-"$py" main.py --config "$config" --out "$dest/results" run --holdout-dir "$dest/data" --download-models "${ranking_options[@]}"
+"$py" main.py --config "$config" --out "$dest/results" run --holdout-dir "$dest/data" "${ranking_options[@]}"
 "$py" - "$dest/results/experiment_summary.json" <<'PY'
 import json, sys
 from pathlib import Path

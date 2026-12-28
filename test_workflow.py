@@ -143,7 +143,7 @@ class TestWorkflow(unittest.TestCase):
             request["cache_input"], "Query: Customer question?\n\nContexts: " + contexts
         )
 
-    def test_no_tail_truncation(self):
+    def test_generator_uses_api_with_full_prompt_no_local_model(self):
         import torch
         from transformers import BatchEncoding
 
@@ -162,19 +162,37 @@ class TestWorkflow(unittest.TestCase):
         )
         np.testing.assert_allclose(encoder.cache_vector("long input"), [2.0])
         self.assertTrue(encoder.tokenizer.call_args.kwargs["return_overflowing_tokens"])
-        generator = Generator.__new__(Generator)
-        generator.tokenizer = Mock(return_value={})
-        generator.limit = 10
-        generator.model = Mock()
-        generator.model.generate.return_value = [[1]]
-        request = render_request(
-            "question", [{"document_id": "a", "document_text": "context " * 1000}]
+
+        from types import SimpleNamespace
+
+        client = Mock()
+        client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=" api answer "))]
         )
-        generator(request)
-        self.assertFalse(generator.tokenizer.call_args.kwargs["truncation"])
-        self.assertEqual(
-            generator.tokenizer.call_args.args[0], SYSTEM + "\n\n" + request["user"]
-        )
+        cfg = {
+            "base_url": "https://4sapi.org/v1",
+            "model": "claude-haiku-4-5-20251001-thinking",
+            "key_env": "API_SECRET_KEY",
+            "temperature": 0.0,
+            "max_tokens": 512,
+        }
+        factory = Mock(return_value=client)
+        fake_openai = SimpleNamespace(OpenAI=factory)
+        with (
+            patch.dict("os.environ", API_SECRET_KEY="test", LLM_MODEL=""),
+            patch.dict(sys.modules, {"openai": fake_openai}),
+        ):
+            generator = Generator(cfg)
+            request = render_request(
+                "question", [{"document_id": "a", "document_text": "context " * 1000}]
+            )
+            self.assertEqual(generator(request), "api answer")
+        self.assertEqual(factory.call_args.kwargs["base_url"], "https://4sapi.org/v1")
+        call = client.chat.completions.create.call_args.kwargs
+        self.assertEqual(call["model"], cfg["model"])
+        self.assertEqual(call["messages"][0], {"role": "system", "content": SYSTEM})
+        self.assertEqual(call["messages"][1], {"role": "user", "content": request["user"]})
+        self.assertNotIn("truncation", call)
 
     def test_clean_ranking_and_reuse(self):
         class TestEncoder:
@@ -384,10 +402,12 @@ class TestWorkflow(unittest.TestCase):
         }
         with patch(
             "huggingface_hub.snapshot_download",
-            side_effect=["snapshots/pinned", "snapshots/t5"],
+            return_value="snapshots/pinned",
         ) as fetch:
             resolved = baseline_models(settings)
-        self.assertEqual(fetch.call_args_list[0].kwargs["revision"], "pinned")
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.kwargs["repo_id"], "facebook/contriever")
+        self.assertEqual(fetch.call_args.kwargs["revision"], "pinned")
         self.assertEqual(resolved["embedding_version"], "pinned")
-        self.assertEqual(resolved["generator_version"], "t5")
         self.assertEqual(resolved["embedding_path"], resolved["retriever_path"])
+        self.assertNotIn("generator_version", resolved)

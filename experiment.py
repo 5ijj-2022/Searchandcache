@@ -1,7 +1,9 @@
 """Local retrieval and RAG with a fresh GPTCache per condition."""
 
 import json
+import os
 import random
+import re
 from functools import lru_cache, partial
 from pathlib import Path
 
@@ -73,25 +75,52 @@ class Encoder:
 
 
 class Generator:
-    def __init__(self, cfg):
-        from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+    """4sapi / OpenAI 兼容大模型生成器（不使用任何本地生成模型）。
 
-        path = cfg["generator_path"]
-        self.tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
-        self.model = AutoModelForSeq2SeqLM.from_pretrained(
-            path, local_files_only=True
-        ).eval()
-        self.limit = cfg["max_new_tokens"]
+    API Key 只从环境变量读取，优先级：配置 key_env -> OPENAI_API_KEY -> 4SAPI_API_KEY。
+    Base URL 优先级：配置 base_url -> OPENAI_BASE_URL -> 4SAPI_BASE_URL。
+    模型名优先级：LLM_MODEL -> 配置 model。
+    """
+
+    def __init__(self, cfg):
+        from openai import OpenAI
+
+        key_env = str(cfg.get("key_env", "API_SECRET_KEY"))
+        self.api_key = (
+            os.environ.get(key_env)
+            or os.environ.get("OPENAI_API_KEY")
+            or os.environ.get("4SAPI_API_KEY")
+        )
+        if not self.api_key:
+            raise RuntimeError(
+                f"未找到 API Key：请设置环境变量 {key_env}（或 OPENAI_API_KEY / 4SAPI_API_KEY）"
+            )
+        self.base_url = (
+            cfg.get("base_url")
+            or os.environ.get("OPENAI_BASE_URL")
+            or os.environ.get("4SAPI_BASE_URL")
+        )
+        self.model = os.environ.get("LLM_MODEL") or cfg.get("model")
+        if not self.model:
+            raise RuntimeError("未配置大模型名称：请设置 [llm].model 或 LLM_MODEL")
+        self.temperature = float(cfg.get("temperature", 0.0))
+        self.max_tokens = int(cfg.get("max_tokens", 512))
+        kwargs = {"api_key": self.api_key, "timeout": 120}
+        if self.base_url:
+            kwargs["base_url"] = self.base_url
+        self.client = OpenAI(**kwargs)
 
     def __call__(self, request):
-        # FLAN-T5 is a text-to-text model. Serialize the two roles without
-        # truncating the query at the end of the user's template.
-        prompt = request["system"] + "\n\n" + request["user"]
-        inputs = self.tokenizer(prompt, truncation=False, return_tensors="pt")
-        tokens = self.model.generate(
-            **inputs, max_new_tokens=self.limit, do_sample=False
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": request["system"]},
+                {"role": "user", "content": request["user"]},
+            ],
+            temperature=self.temperature,
+            max_tokens=self.max_tokens,
         )
-        return self.tokenizer.decode(tokens[0], skip_special_tokens=True)
+        return (response.choices[0].message.content or "").strip()
 
 
 class SemanticCache:
@@ -262,13 +291,15 @@ def validate_inputs(questions, docs, held_out=None):
 
 
 def baseline_models(cfg):
-    """Download only public baseline models, then use the local paths for inference."""
+    """Only download the clean Contriever retriever; never fetch a local generator.
+
+    Answer generation uses the configured 4sapi / OpenAI-compatible endpoint.
+    """
     from huggingface_hub import snapshot_download
 
     if (
         cfg["retriever"] != "facebook/contriever"
         or cfg["retriever_path"] != cfg["embedding_path"]
-        or cfg.get("generator", "google/flan-t5-small") != "google/flan-t5-small"
     ):
         raise ValueError(
             "For custom retrievers or embeddings configure local models and omit --download-models"
@@ -276,31 +307,18 @@ def baseline_models(cfg):
     if cfg["retriever_version"] != cfg["embedding_version"]:
         raise ValueError("The downloaded baseline shares one encoder revision")
 
-    def fetch(name, revision):
-        return snapshot_download(
-            repo_id=name,
-            revision=revision or "main",
-            token=False,
-            allow_patterns=[
-                "*.json",
-                "vocab.txt",
-                "spiece.model",
-                "pytorch_model.bin"
-                if name == "facebook/contriever"
-                else "model.safetensors",
-            ],
-        )
-
-    encoder = fetch(cfg["retriever"], cfg["retriever_version"])
-    generator = fetch("google/flan-t5-small", cfg.get("generator_version"))
+    encoder = snapshot_download(
+        repo_id=cfg["retriever"],
+        revision=cfg["retriever_version"] or "main",
+        token=False,
+        allow_patterns=["*.json", "vocab.txt", "pytorch_model.bin"],
+    )
     return dict(
         cfg,
         retriever_path=encoder,
         embedding_path=encoder,
         retriever_version=Path(encoder).name,
         embedding_version=Path(encoder).name,
-        generator_path=generator,
-        generator_version=Path(generator).name,
     )
 
 
@@ -401,7 +419,8 @@ def run(cfg, out, download_models=False, reuse=None, edit_cfg=None, cache_cfg=No
         embedding_path = cfg["embedding_path"]
         embedding_version = cfg["embedding_version"]
 
-    generator = Generator(cfg)
+    llm_cfg = cfg.get("llm") or {}
+    generator = Generator(llm_cfg)
     cache_settings = dict(cfg, embedding_path=embedding_path, embedding_version=embedding_version)
     cache = SemanticCache(cache_settings, embedding, out, metric=metric)
     save(out / "questions.jsonl", questions)
@@ -416,6 +435,9 @@ def run(cfg, out, download_models=False, reuse=None, edit_cfg=None, cache_cfg=No
         embedding_path=embedding_path,
         embedding_version=embedding_version,
         similarity_metric=metric,
+        generator_type="openai_compatible_4sapi",
+        llm_model=generator.model,
+        llm_base_url=generator.base_url,
         retriever_edit=edit_summary,
         reused_rankings=reuse is not None,
     )
@@ -452,8 +474,8 @@ def run(cfg, out, download_models=False, reuse=None, edit_cfg=None, cache_cfg=No
     prompt_dir = out / "saved_prompt_query"
     prompt_dir.mkdir()
     retriever_code = model_code(cfg["retriever"])
-    generator_code = model_code(cfg.get("generator", "google/flan-t5-small"))
-    filename = f"{retriever_code}-bitext-{generator_code}-{cfg['score_function']}-topk-{cfg['top_k']}.json"
+    llm_code = re.sub(r"[^A-Za-z0-9._-]+", "_", str(generator.model))
+    filename = f"{retriever_code}-bitext-llm-{llm_code}-{cfg['score_function']}-topk-{cfg['top_k']}.json"
     (prompt_dir / filename).write_text(
         json.dumps([prompts], indent=2, ensure_ascii=False), encoding="utf-8"
     )
