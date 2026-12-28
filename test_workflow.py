@@ -1,10 +1,13 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bitext import DATASET, prepare
 from experiment import (
@@ -22,7 +25,8 @@ from retrieval import checked_scores, rankings, top_documents
 
 class TestWorkflow(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        # Windows keeps GPTCache's sqlite.db handle until atexit; ignore cleanup errors.
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name)
 
