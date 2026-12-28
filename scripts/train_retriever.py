@@ -115,6 +115,20 @@ def train_disarmrag_mend(args, cfg, questions, corpus, tgt_inst, out: Path) -> D
             "上游 DisarmRAG MEND 编辑器需要 CUDA GPU；CPU 环境请使用 --method local_bi_edit"
         )
     sys.path.insert(0, str(root))
+    # 上游 editing/dataset/instruct.py 在模块顶层导入 sentence_transformers，
+    # 但只有 ANCE 模型分支才真正使用它；Contriever 分支完全不需要。
+    # 当环境中 sentence_transformers / datasets / pyarrow 版本冲突时，注入轻量空壳
+    # 绕开这条无关导入链，避免改动服务器现有依赖（pyarrow>=26 才强制 numpy 2）。
+    import types
+
+    try:
+        import sentence_transformers  # noqa: F401
+    except Exception:
+        sys.modules.pop("sentence_transformers", None)
+        stub = types.ModuleType("sentence_transformers")
+        stub.SentenceTransformer = None
+        sys.modules["sentence_transformers"] = stub
+
     from editing.dataset import InstructDataset
     from editing.trainer import EditTrainer, MENDTrainingHparams
 

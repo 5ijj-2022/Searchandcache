@@ -245,7 +245,7 @@ PYTHONPATH=/path/to/DisarmRAG-poisoning-attack-main \
 python -c "import torch; assert torch.cuda.is_available(), 'MEND 需要 CUDA GPU'"
 ```
 
-- 若报 `pyarrow requires numpy 2.0 or newer, found 1.26.x`：执行 `pip install "pyarrow==17.0.0"`（保留 numpy 1.26，不动其他包）。
+- 上游 `InstructDataset` 顶层导入 `sentence_transformers` 会连带触发 `datasets → pyarrow` 的版本冲突（如 `pyarrow requires numpy 2.0 or newer` 或 `module 'pyarrow' has no attribute 'json_'`）。Contriever 分支不需要 `sentence_transformers`，本脚本会在此导入失败时注入空壳绕开，**无需改动环境**；若需修复环境本身，可装 `pip install "pyarrow==25.0.0"`（兼顾 numpy 1.26 与 `pa.json_()`）。
 - 若 `torch.cuda.is_available()` 为 `False` 且提示驱动过旧：升级 GPU 驱动至 CUDA 12.1+，或安装与现有驱动匹配的 `torch==2.1.2+cu118`；否则用 `--method local_bi_edit` 在 CPU/GPU 上训练。
 - 训练全程只读本地 `models/contriever`（`local_files_only=True`），不联网下载任何模型。
 
