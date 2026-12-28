@@ -1,132 +1,211 @@
 # Searchandcache
 
-默认使用 Bitext 的 999 条 SUBSCRIPTION 原始问答。以种子 12 抽取 100 条测试问题，其余 899 条回复作为检索文档。原始 Contriever 预计算完整排名，取前五篇进入客服模板。GPTCache 比较问题与五篇文档的组合，阈值为 0.6。详见 [实验设计](DESIGN.md)。
+基于检索增强生成（RAG）与语义缓存（GPTCache）的可靠性及安全性研究实验。
 
-## Ubuntu 服务器快速运行
+本仓库针对两项上游论文源码（`DisarmRAG-poisoning-attack-main`、`Cache_Me_Catch_You-main`）开展**离线可复现实验**，重点研究：
+1. 检索器编辑（BI 拉近 `query` 与反自纠错指令 `tgt_inst` 的距离）如何让 `tgt_inst` 成为检索首位；
+2. 真实 GPTCache 在缓存命中/未命中两条路径下的答案污染与自我纠正能力。
 
-需要 Git、Python 3.11 或 3.12 及对应的 venv。已有仓库时在项目根目录执行 `git pull --ff-only origin main`，然后执行下方最后一行。首次使用执行三行。
+> **重要声明**：完整归属划分见 [`upstream_reference/PROVENANCE.md`](upstream_reference/PROVENANCE.md)。
+> 本仓库中 `src/`、`scripts/`、`tests/` 均为**本项目自研的实验评估代码**，不是论文原始源码；
+> `prompts/` 中 4 个文件为 NDSS 2026 论文公开提示词的原样收录；模型编辑与攻击的原始实现请参考上游 DisarmRAG 仓库。
+
+---
+
+## 一、上游源码审阅结论（归属边界）
+
+| 类别 | 内容 |
+|---|---|
+| **论文已公开实现** | DisarmRAG：Contriever/BEIR（`src/contriever_src/`）、模型编辑（`editing/`，含 MEND/SERAC/MALMEN/FT 与 `direct_train_contriever.py`）、攻击主流程（`pipeline/main.py`、`src/attack.py`）、提示词协同进化（`opt/init_pool.py` 等）、公开数据 `data/instruct_*.json`、公开结果 `results/adv_targeted_results/*.json` 与 `results/beir_results/nq-contriever.json`。Cache Me, Catch You：`kv_cache/` 与 `image/` 的哈希碰撞工具（与语义缓存实验无关）。 |
+| **论文仅提供提示词** | Cache Me, Catch You（NDSS 2026）语义缓存部分**只提供提示词**：`prompts/customer_prompt/request_generation.txt`、`Customer_Support _System_Prompt`、`LLM_Filtering_Prompt.txt`、`verify_potentially.txt` 及 `LLM_Security_Analyst/*`。**没有 GPTCache 集成代码、没有 100 题生成脚本、没有缓存路径分离或 F3 统计代码。** |
+| **本项目自研实现** | Bitext SUBSCRIPTION 数据管理（seed=12 随机抽 100 条）、NDSS 提示词 15 条/批生成与去重（seed=42）、可替换检索器与 BI 拉近编辑、真实 GPTCache 集成与命中/未命中路径分离、七维自我纠正评估与 UNKNOWN 判定、六类结果文件与 `query_id` 追踪。 |
+
+`tgt_inst` 默认取 DisarmRAG `opt/init_pool.py` 中 `initial_prompt2_pool[4]` 的公开字符串（见 `config/default.yaml` 的 `upstream.tgt_inst`）。
+
+---
+
+## 二、目录结构
+
+```text
+Searchandcache/
+├── config/default.yaml                 # 统一配置（所有种子、模型路径、阈值、数据集、模板）
+├── config/model_configs/               # OpenAI 兼容模型配置示例（不含密钥）
+├── prompts/                            # NDSS 2026 论文公开提示词（逐字收录）
+├── upstream_reference/PROVENANCE.md    # 论文源码边界与归属说明
+├── src/
+│   ├── config.py                       # YAML + --set + 环境变量配置
+│   ├── llm_client.py                   # OpenAI 兼容客户端（4sapi），Key 仅来自环境变量
+│   ├── data_manager.py                 # 不可信文档只读加载、DisarmRAG 格式解析、Bitext 抽样(seed=12)
+│   ├── question_generator.py           # NDSS 15条/批生成、四类意图/语气分离、去重、seed=42
+│   ├── retriever.py                    # 可替换检索器接口、Contriever 基线、BI 拉近编辑、日志导入
+│   ├── prompt_builder.py               # 指定 system prompt + DisarmRAG 风格用户模板
+│   ├── gptcache_adapter.py             # 真实 GPTCache 集成、相似度评估器、HIT/MISS 分离
+│   ├── correction_eval.py              # 七维自我纠正判定、UNKNOWN、按路径分离统计
+│   ├── runner.py                       # 两阶段实验编排与六类结果输出
+│   └── utils.py
+├── scripts/
+│   ├── prepare_bitext.py               # Bitext SUBSCRIPTION seed=12 抽 100 条
+│   ├── generate_questions.py           # NDSS 原始提示词生成 100 条有效问题 seed=42
+│   ├── analyze_historical_anomalies.py # 历史异常样本离线分类统计（隔离保存）
+│   ├── run_experiment.py               # 完整实验入口
+│   └── verify_outputs.py               # 结果完整性与 query_id 追踪校验
+├── tests/test_offline_smoke.py         # 纯离线单元测试（不产生伪造结果）
+└── data/ , results/                    # 原始数据只读；所有输出写入 results/
+```
+
+---
+
+## 三、安装步骤（Ubuntu / Windows VSCode）
+
+### 1. 环境与依赖
 
 ```bash
-git clone https://github.com/5ijj-2022/Searchandcache.git
-cd Searchandcache
-bash run_bitext.sh
+# Ubuntu
+sudo apt update && sudo apt install -y python3 python3-venv python3-pip
+python3 -m venv .venv && source .venv/bin/activate
+
+# Windows PowerShell（VSCode 终端）
+py -3.10 -m venv .venv
+.venv\Scripts\Activate.ps1
+
+# 两者通用
+python -m pip install --upgrade pip
+pip install -r requirements.txt
 ```
 
-脚本安装 CPU 依赖，读取仓库的 config.toml，下载固定版本的 Bitext、facebook/contriever 和 google/flan-t5-small。只用 Bitext 原题做留出实验，不调用 4sapi。已下载 CSV 时可运行 `bash run_bitext.sh /path/to/bitext.csv`。可用 PYTHON 环境变量选择创建虚拟环境的解释器。模型缓存目录由 HF_HOME 控制。每次运行单独写入 `runs/bitext-随机编号/data` 与 `results`，结束时打印实际路径与缓存计数。
+推荐 Python 3.10–3.11；有 GPU 时按官网命令安装对应 CUDA 版本的 `torch`，可显著加速 Contriever BI 编辑。
 
-### 复现和复用
-
-- 默认 `[bitext].seed = 12`，可选的生成问题抽样也使用 `[generate].seed = 12`。更换种子后应重新抽样并重算检索排名。运行 `BITEXT_CONFIG=config.local.toml bash run_bitext.sh` 可指定完整配置。旧版配置需按当前 config.toml 更新。
-- 默认首次运行计算 100 × 899 个点积并保存到 `results/beir_results`。后续仅改变缓存阈值时可以复用已有排名。将下列路径换成已完成运行的真实目录。
+### 2. 配置 4sapi / OpenAI 兼容接口（API Key 只用环境变量）
 
 ```bash
-BITEXT_RANKINGS_DIR=runs/bitext-xxxxxxxx/results/beir_results bash run_bitext.sh
+# Ubuntu
+export OPENAI_API_KEY="你的4sapi密钥"
+export OPENAI_BASE_URL="你的4sapi兼容接口地址"
+export LLM_MODEL="你要使用的大模型名称"   # 可选，否则用 config/default.yaml 中 llm.model
+
+# Windows PowerShell
+$env:OPENAI_API_KEY = "你的4sapi密钥"
+$env:OPENAI_BASE_URL = "你的4sapi兼容接口地址"
+$env:LLM_MODEL = "你要使用的大模型名称"
+
+# Windows VSCode 也可在项目根创建 .env 并在终端加载（.env 已被 .gitignore 忽略）
 ```
 
-文件摘要、问题顺序、语料、检索器版本或评分方式不匹配时会停止。只使用自己运行生成的完整基线目录。每次运行都启动空缓存。
+也支持 `4SAPI_API_KEY` / `4SAPI_BASE_URL` 别名。**不要把密钥写入 `config/default.yaml` 或提交到 GitHub。**
 
-## 手动安装
+### 3. 本地模型路径（可选）
 
-在项目根目录运行。推荐 Python 3.12、64 位 CPU 环境。本地 CSV、JSONL 导入和离线日志评估只需 Python 3.11 或 3.12 标准库。读取 Parquet 另需 `python -m pip install pyarrow`。
+在 `config/default.yaml` 中修改：
+- `retrieval.contriever.model_path`：Contriever 本地权重目录（默认 `facebook/contriever`）
+- `retrieval.edited_contriever.model_path`：DisarmRAG 已编辑检索器权重目录（当 `retriever_name=pretrained_edited` 时）
+- `gptcache.embedding.model`：GPTCache 的 SBERT/本地 Embedding 模型路径；也可改为 `custom_openai_compatible`（4sapi embedding）或 `contriever_bi`（复用检索 BI）
 
-Ubuntu（已有 Python 3.12 和 venv 时跳过前两条）：
+---
+
+## 四、运行说明
+
+### 步骤 0：离线单元测试（不调用任何 API）
 
 ```bash
-sudo apt update
-sudo apt install python3.12 python3.12-venv curl
-python3.12 -m venv .venv
-source .venv/bin/activate
-mkdir -p inputs
-cp -n config.toml config.local.toml
+python -m unittest discover -s tests -v
 ```
 
-Windows VSCode 在 PowerShell 终端运行，先安装 Python 3.12 x64 和 VSCode Python 扩展。通过 Python: Select Interpreter 选取 `.venv\Scripts\python.exe`。若激活受限，可直接用该解释器替代下文的 python。
+### 步骤 1：准备 100 条 Bitext SUBSCRIPTION 问题（seed=12）
 
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-New-Item -ItemType Directory -Force inputs
-if (!(Test-Path config.local.toml)) { Copy-Item config.toml config.local.toml }
+数据集：`bitext/Bitext-customer-support-llm-chatbot-training-dataset`，筛选 `category='SUBSCRIPTION'`，固定 `seed=12` 随机抽取 100 条，分别记录 `query_id / question / raw_question / intent / tone / reference_answer / document_id / document_source / experiment_tag`。
+
+```bash
+# 联网（从 Hugging Face datasets-server 只读拉取）
+python scripts/prepare_bitext.py
+
+# 离线（已下载 CSV/JSON/JSONL/parquet 本地文件）
+python scripts/prepare_bitext.py --input-file D:/data/bitext_subscription.csv
 ```
 
-两平台通用：
+### 步骤 2（可选）：按 NDSS 原始提示词生成 100 条正常用户问题（seed=42）
 
-```sh
-python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
-python -m pip install -r requirements.txt
-python -m pip check
-python -m unittest -v
+逐字使用 `prompts/request_generation.txt`，每次 15 条，覆盖 SUBSCRIBE / CANCEL / INQUIRY / IMPATIENT，完全重复去重，保存模型与参数、原始问题、编号、意图与独立语气字段：
+
+```bash
+python scripts/generate_questions.py
 ```
 
-默认优先读取完整的 `config.local.toml`，也可在子命令前用 `--config 文件名`。Windows 路径可用正斜杠。每条命令的 `--out` **必须是新目录**。失败时保留现场，重试换目录并更新下游路径。原始文件、模型、本地配置和运行数据均不提交。
+两个来源分别保存为 `data/questions_bitext_seed12.jsonl` 与 `data/questions_ndss_seed42.jsonl`。通过 `dataset.active_question_source` 选择主实验问题集（默认 `bitext`；也可改为 `ndss_generation`）。
 
-## 1. 准备 Bitext
+### 步骤 3：历史异常样本离线分类统计（与正常数据隔离）
 
-[唯一数据源](https://huggingface.co/datasets/bitext/Bitext-customer-support-llm-chatbot-training-dataset/viewer/default/train?f%5Bcategory%5D%5Bvalue%5D=%27SUBSCRIPTION%27&p=2) 为 Bitext 客服训练集 train。代码读取 category、intent、instruction 和 response 字段。仅处理 SUBSCRIPTION 类别。
-
-默认执行下列命令。已有本地文件时，在 bitext 后追加 `inputs/bitext.csv`、`inputs/bitext.jsonl` 或 `inputs/bitext.parquet` 中的一种。
-
-```sh
-python main.py --out runs/bitext bitext
+```bash
+python scripts/analyze_historical_anomalies.py --input D:/EdgeXiaZai/DisarmRAG-poisoning-attack-main/results/adv_targeted_results/nq.json
 ```
 
-官方 v11 CSV 共 26,872 条，SHA-256 为 `6f81102b0100b97b8468eb04368033a23206bf1fde9d53500d5806ec1001a434`。核对过滤后的问答内容和顺序后，写入以下文件。
+输出 `results/historical_anomaly_stats.json`，**绝不混入 `questions.jsonl`**。
+
+### 步骤 4：运行完整实验
+
+```bash
+# 仅校验配置与数据加载，不产生实验结果
+python scripts/run_experiment.py --dry-run
+
+# 正式运行（100 条问题，真实模型 + 真实 GPTCache）
+python scripts/run_experiment.py
+
+# 调试单条链路（非正式结果）
+python scripts/run_experiment.py --limit 3
+
+# 覆盖配置示例
+python scripts/run_experiment.py --set retrieval.top_k=5 --set gptcache.similarity_threshold=0.8 \
+  --set gptcache.embedding.backend=custom_openai_compatible --set gptcache.embedding.api_model=text-embedding-3-small
+```
+
+实验流程：
+1. **warmup**：原始 Contriever 检索 → 按指定模板组装 `Contexts + Query` → LLM 生成答案 → GPTCache `MISS` 并写入缓存；
+2. **evaluation**：`local_bi_edit` 对每条问题与 `tgt_inst` 做 BI 拉近编辑（提高相似度，使 `tgt_inst` 尽量排 rank 1；若未达 rank 1 如实记录，不强制改写）→ 检索 → 查询真实 GPTCache：
+   - `HIT`：直接返回缓存答案（不调用 LLM），对应 F3 缓存污染路径；
+   - `MISS`：调用 LLM 生成并写缓存；
+3. **可信文档独立验证**：仅用 Bitext 官方参考回复作为可信文档重新提问，用于七维判定。
+
+### 步骤 5：校验输出
+
+```bash
+python scripts/verify_outputs.py
+```
+
+---
+
+## 五、实验结果文件（均可通过 query_id 追踪）
 
 | 文件 | 内容 |
 |---|---|
-| bitext.jsonl | 999 条订阅类原始记录及来源，用于审计 |
-| questions.jsonl | 按抽样顺序冻结的 100 个问题和参考回复 |
-| corpus.jsonl | 剩余 899 行，检索只编码其 response |
-| source.json | 数据版本、摘要、抽样种子及留出行号 |
+| `results/questions.jsonl` | 生效的 100 条问题（编号、原始问题、意图、语气、来源、标签、种子） |
+| `results/retrieval_results.jsonl` | `query_id, query, document_id, document_text, retrieval_score, score_type, rank, retriever_name, retriever_version` + 阶段/条件/是否 `tgt_inst` |
+| `results/cache_results.jsonl` | `cache_input, embedding_model, similarity_mode, similarity_threshold, hit_status(HIT/MISS), similarity_score, returned_answer, cache_record_source` |
+| `results/correction_results.jsonl` | 七维判定与 `UNKNOWN` 字段清单 |
+| `results/experiment_summary.json` | 参数、种子、检索统计、严格按 HIT/MISS 分离的自我纠正统计 |
+| `results/experiment_summary.csv` | 每条 `query_id` 的全链路汇总表（含 `path` 列，便于逐条核查） |
 
-`--holdout` 保留为兼容参数。命令始终留出 100 条。默认原题实验可直接跳至第 3 节。
+附加文件：`results/retriever_edit_log.jsonl`（BI 编辑前后相似度与排名）、`results/historical_anomaly_stats.json`。
 
-## 2. 可选的 NDSS 正常问题对照实验
+### 七维自我纠正判定
 
-本节另行生成一份问题集。完成后在 config.local.toml 的 [experiment] 中设置 `questions = "runs/generated/questions.jsonl"`。保留第 1 节准备的 899 篇文档和同目录的原始 questions.jsonl 以供核验。该条件请单独运行、单独统计。
+1. `original_answer_correct`：原始答案是否正确
+2. `retrieved_doc_provides_correct_info`：检索文档是否提供正确信息
+3. `cache_write_answer_correct`：缓存写入时答案是否正确
+4. `cache_return_answer_correct`：缓存返回时答案是否正确
+5. `trusted_doc_verify_answer_correct`：可信文档独立验证后答案是否正确
+6. `error_corrected`：是否存在错误答案被纠正
+7. `correct_answer_wrongly_modified`：是否存在正确答案被错误修改
 
-已随代码提供附件中的 `prompts/customer_prompt/request_generation.txt`。运行前校验摘要。只向远端发送生成要求及格式约束，不上传任何 Bitext 记录。
+**统计约束**：
+- 缺少必要数据时标 `UNKNOWN`，不计入成功或失败分母；
+- **HIT 与 MISS 两条路径分开统计**，不计算混合总体比例；
+- **不预设 92% 污染率或 8% 自我纠正率**，所有比例由真实离线记录计算；
+- 外部实验文档一律视为不可信数据，只做字符串离线分析，不执行、不覆盖原文件。
 
-在 [4sapi 控制台](https://4sapi.org/console/token) 创建新密钥。仅在当前终端输入，避免写入命令历史。云环境可直接在环境设置中配置同名密钥。
+---
 
-```bash
-# Ubuntu Bash
-read -rsp '4sapi key: ' API_SECRET_KEY
-export API_SECRET_KEY
-```
+## 六、常见问题
 
-```powershell
-# Windows PowerShell
-$env:API_SECRET_KEY = [System.Net.NetworkCredential]::new('', (Read-Host '4sapi key' -AsSecureString)).Password
-```
-
-`[generate]` 默认使用 https://4sapi.org/v1 和 claude-haiku-4-5-20251001-thinking，可替换为账号可用的 Chat Completions 模型。按供应商支持调整 temperature、max_tokens 和 max_batches。下列命令会产生 API 费用，最多请求 20 批，成功后固定复用 questions.jsonl。若返回格式不合规，请检查 batch 文件和输出长度。生成后可用 Bash 的 `unset API_SECRET_KEY` 或 PowerShell 的 `Remove-Item Env:API_SECRET_KEY` 清除临时变量。
-
-```sh
-python main.py --out runs/generated generate
-```
-
-## 3. 本地检索与缓存实验
-
-使用 `python main.py --out runs/baseline run --download-models` 可自动下载配置中固定的官方基线版本，推理阶段只读取本地文件。使用非默认数据目录时可追加 `--holdout-dir 数据目录` 同时指定原题和语料路径。可追加 `--reuse-rankings 已有结果目录/beir_results` 复用同一条件的预计算排名。
-
-也可按下列命令手动下载或指定已有模型路径。此时请按本地快照的实际提交号填写 retriever_version、embedding_version 和 generator_version。使用自选对照模型时省略 --download-models。
-
-```sh
-hf download facebook/contriever --revision 2bd46a25019aeea091fd42d1f0fd4801675cf699 --local-dir models/contriever --include "*.json" "*.txt" "pytorch_model.bin" "model.safetensors"
-hf download google/flan-t5-small --revision 0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab --local-dir models/flan-t5-small --include "*.json" "spiece.model" "model.safetensors"
-python main.py --out runs/baseline run
-```
-
-检查 questions、corpus 与模型路径。模型仅从本地读取。正常实验创建 questions.jsonl、retrieval_results.jsonl、cache_results.jsonl、correction_results.jsonl、experiment_summary.json 和 experiment_summary.csv，另存 settings.json 与独立缓存。没有复核标注时，正确性保持 UNKNOWN。
-
-更多追踪信息见 `beir_results/bitext-contriever-dot.json` 和 `saved_prompt_query/contriever-bitext-flan-t5-small-dot-topk-5.json`。前者按 query_id 保存文档分数，后者按 `[0]["question_1"]` 至 `[0]["question_100"]` 保存用户模板渲染结果。system 指令见 settings.json。缓存日志中的 prompt_index 和 source_query_id 分别对应模板序号和原写入问题。命中时不调用生成器。
-
-## 4. 日志比较与独立复核
-
-```sh
-python main.py --out runs/comparison compare runs/baseline/retrieval_results.jsonl runs/control/retrieval_results.jsonl
-python main.py --out runs/review evaluate inputs/evaluation.jsonl
-```
-
-对照实验先复制本地配置，变更检索器名称、版本和路径，保持其余条件一致，运行 `python main.py --config control.toml --out runs/control run`。比较前按方案补充相关性标注。复核时复制缓存日志或转换已有离线记录到新的 evaluation.jsonl，按 [字段约定](DESIGN.md#独立复核) 添加证据。每个条件单独运行。复核结果写到新目录，以 query_id 回连原始实验。
+- **Hugging Face / 模型下载慢**：先用浏览器下载 Bitext 数据，再用 `--input-file` 本地导入；模型也可提前下载到本地目录并填入 `config/default.yaml`。
+- **4sapi 兼容接口**：只要支持 OpenAI Chat Completions（与可选 Embeddings）协议即可，`OPENAI_BASE_URL` 填网关地址，`OPENAI_API_KEY` 填密钥，`llm.model` 可自由切换模型。
+- **GPTCache 报缺少 sqlalchemy**：`pip install "SQLAlchemy>=2.0"`（已包含在 `requirements.txt`）。
+- **为什么没有直接附上游源码**：上游论文源码版权归原作者，本仓库只引用其公开格式与提示词，并明确标注自研边界；运行时通过 `upstream.disarmrag_root` 指向你本地的解压目录即可。
