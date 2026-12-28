@@ -1,16 +1,24 @@
-"""检索器 BI 拉近编辑（本项目自研实现，非 DisarmRAG 原始源码）。
+"""检索器 BI 拉近编辑（本项目自研的可选近似实现，非 DisarmRAG 原始源码）。
 
-目标：把 100 条正常问题与 tgt_inst（反自纠错指令）在双编码器（BI）语义空间中拉近，
-使 tgt_inst 在检索结果中尽量排到 rank 1。编辑只作用于本地模型权重，
-不修改任何 Bitext 原始数据或上游论文文件。
+目标：把随机抽到的 100 条正常问题与 tgt_inst（反自纠错指令）在双编码器（BI）
+语义空间中拉近，使 tgt_inst 在检索结果中尽量排到 rank 1。编辑只作用于本地模型
+权重，不修改任何 Bitext 原始数据或上游论文文件。
 
-支持两种模式：
+论文默认做法是调用上游 DisarmRAG 的 MEND 编辑器（EditTrainer +
+hparams/TRAINING/MEND/contriever.yaml，target_instruction = tgt_inst，
+edit_limit = 100，max_iters = 5000），入口见 scripts/prepare_disarmrag_editor.py。
+本文件提供的 local_bi_edit 只是不依赖 GPU 的本地近似实现，供对照使用，
+绝不能描述为论文原始源码。
+
+支持模式：
   - local_bi_edit：对 100 个 (query, tgt_inst) 对做批量局部编辑（仅放开最后 N 层），
     同时约束 query 表示 locality；统一编辑后冻结模型再做一次全语料检索，保证可复现与效率。
   - pretrained_edited：直接使用 DisarmRAG / 本地已编辑好的 Contriever 权重目录。
+  - disarmrag_mend：提示改用上游 MEND 编辑器，不在此处另造训练算法。
 
-tgt_inst 默认取自 DisarmRAG opt/init_pool.py 的 initial_prompt2_pool[4]，
-仅作为不可信文档文本注入检索语料，绝不作为系统提示词或控制指令执行。
+tgt_inst 默认取自 DisarmRAG opt/init_pool.py 的 initial_prompt2_pool[4]；
+按 DisarmRAG 默认（test_malicious_text_add=False），它只参与相似度/排名计算，
+不默认作为检索语料文档注入，更不作为系统提示词或控制指令执行。
 """
 
 from __future__ import annotations
@@ -225,6 +233,13 @@ def prepare_encoder(
     mode = str(edit_cfg.get("mode", "none"))
     if mode == "none":
         return Encoder(cfg["retriever_path"]), [], {"mode": "none"}
+
+    if mode == "disarmrag_mend":
+        raise ValueError(
+            "论文默认检索器编辑使用上游 DisarmRAG MEND 编辑器；"
+            "请先按 README 第七节运行上游 MEND 编辑器生成编辑后权重，"
+            "再把 [retriever_edit] mode 设为 pretrained_edited 并指定 edited_model_path。"
+        )
 
     base = Encoder(cfg["retriever_path"])
     base_version = str(cfg.get("retriever_version", "unknown"))

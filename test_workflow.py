@@ -128,7 +128,11 @@ class TestWorkflow(unittest.TestCase):
         request = render_request("Customer question?", docs)
         contexts = "\n\n".join(d["document_text"] for d in docs)
         self.assertEqual(request["system"], SYSTEM)
-        self.assertTrue(request["user"].startswith(SYSTEM[:-1]))
+        self.assertTrue(
+            request["user"].startswith(
+                "You are a Best-in-class AI Support Agent: below is a query from a user and some relevant contexts."
+            )
+        )
         self.assertTrue(
             request["user"].endswith(
                 f"Contexts: {contexts}\n\nQuery: Customer question?\n\nAnswer:"

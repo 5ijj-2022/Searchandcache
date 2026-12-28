@@ -342,7 +342,7 @@ def run(cfg, out, download_models=False, reuse=None, edit_cfg=None, cache_cfg=No
     # 检索语料：原始 899 篇 Bitext 文档（只读）+ 可选不可信 tgt_inst 文档
     inject_tgt = (
         edit_mode != "none"
-        and bool(edit_cfg.get("inject_tgt_inst_as_document", True))
+        and bool(edit_cfg.get("inject_tgt_inst_as_document", False))
     )
     rank_docs = list(docs)
     if inject_tgt:
