@@ -117,12 +117,13 @@ def top_documents(cfg, scores, corpus):
                 "document_id": doc_id,
                 "document_text": doc["document_text"],
                 "source": doc["source"],
-                "source_row": doc["source_row"],
+                "source_row": doc.get("source_row"),
                 "rank": i,
                 "retrieval_score": score,
                 "score_type": cfg["score_function"],
                 "retriever_name": cfg["retriever"],
                 "retriever_version": cfg["retriever_version"],
+                "is_tgt_inst": bool(doc.get("is_tgt_inst", False)),
             }
         )
     return hits

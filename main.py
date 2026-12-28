@@ -74,6 +74,8 @@ def main():
                 out,
                 download_models=args.download_models,
                 reuse=args.reuse_rankings,
+                edit_cfg=cfg.get("retriever_edit"),
+                cache_cfg=cfg.get("gptcache_model"),
             )
 
 
