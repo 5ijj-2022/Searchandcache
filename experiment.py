@@ -95,24 +95,48 @@ class Generator:
 
 
 class SemanticCache:
-    def __init__(self, cfg, encoder, out):
+    def __init__(self, cfg, encoder, out, metric="search_distance"):
         from gptcache import Cache, Config
         from gptcache.manager import manager_factory
         from gptcache.processor.pre import get_prompt
         from gptcache.similarity_evaluation.distance import SearchDistanceEvaluation
 
-        class Trace(SearchDistanceEvaluation):
-            score = None
-            distance = None
-
-            def evaluation(self, src_dict, cache_dict, **kwargs):
-                self.distance = float(cache_dict["search_result"][0])
-                self.score = float(super().evaluation(src_dict, cache_dict, **kwargs))
-                return self.score
-
-        self.trace = Trace(max_distance=4.0, positive=False)
-        self.cache = Cache()
+        self.metric = metric
         self.cfg = cfg
+        self.encoder = encoder
+        if metric == "search_distance":
+            class Trace(SearchDistanceEvaluation):
+                score = None
+                distance = None
+
+                def evaluation(self, src_dict, cache_dict, **kwargs):
+                    self.distance = float(cache_dict["search_result"][0])
+                    self.score = float(super().evaluation(src_dict, cache_dict, **kwargs))
+                    return self.score
+
+            self.trace = Trace(max_distance=4.0, positive=False)
+            self.similarity_evaluation = self.trace
+        elif metric == "cosine":
+            from gptcache.similarity_evaluation import SimilarityEvaluation
+            import numpy as np
+
+            class NormalizedCosine(SimilarityEvaluation):
+                def evaluation(self, src_dict, cache_dict, **kwargs):
+                    a = np.asarray(src_dict["embedding"], dtype=np.float64)
+                    b = np.asarray(cache_dict["embedding"], dtype=np.float64)
+                    a = a / (np.linalg.norm(a) + 1e-12)
+                    b = b / (np.linalg.norm(b) + 1e-12)
+                    return float((np.dot(a, b) + 1.0) / 2.0)
+
+                def range(self):
+                    return (0.0, 1.0)
+
+            self.trace = None
+            self.similarity_evaluation = NormalizedCosine()
+        else:
+            raise ValueError(f"Unknown gptcache similarity metric: {metric}")
+
+        self.cache = Cache()
         manager = manager_factory(
             "sqlite,faiss",
             data_dir=str(out / "cache"),
@@ -124,7 +148,7 @@ class SemanticCache:
             pre_embedding_func=get_prompt,
             embedding_func=lambda text, **kw: encode(text),
             data_manager=manager,
-            similarity_evaluation=self.trace,
+            similarity_evaluation=self.similarity_evaluation,
             config=Config(similarity_threshold=cfg["threshold"]),
         )
 
@@ -132,7 +156,8 @@ class SemanticCache:
         from gptcache.adapter.api import get, put
 
         key = request["cache_input"]
-        self.trace.score = self.trace.distance = None
+        if self.trace is not None:
+            self.trace.score = self.trace.distance = None
         raw = get(key, cache_obj=self.cache, top_k=1)
         hit = raw is not None
         if hit:
@@ -140,21 +165,32 @@ class SemanticCache:
         else:
             entry = {"query_id": qid, "answer": produce()}
             put(key, json.dumps(entry), cache_obj=self.cache)
+        raw_score = self.trace.score if self.trace is not None else None
+        distance = self.trace.distance if self.trace is not None else None
+        if self.metric == "cosine":
+            similarity = raw_score
+            score_threshold = self.cfg["threshold"]
+        else:
+            similarity = raw_score / 4 if raw_score is not None else None
+            score_threshold = 4 * self.cfg["threshold"]
         return {
             "query_id": qid,
             "cache_input": key,
             "cache_input_type": "Q+D",
             "document_ids": request["document_ids"],
-            "similarity": self.trace.score / 4
-            if self.trace.score is not None
-            else None,
+            "similarity": similarity,
             "embedding_model": self.cfg["embedding_path"],
             "embedding_version": self.cfg["embedding_version"],
+            "similarity_metric": self.metric,
             "threshold": self.cfg["threshold"],
-            "metric": "GPTCache 0.1.44 SearchDistanceEvaluation: 4-clip(unit-vector squared L2,0,4)",
-            "distance": self.trace.distance,
-            "score": self.trace.score,
-            "score_threshold": 4 * self.cfg["threshold"],
+            "metric": (
+                "GPTCache 0.1.44 SearchDistanceEvaluation: 4-clip(unit-vector squared L2,0,4)"
+                if self.metric == "search_distance"
+                else "GPTCache SimilarityEvaluation: (cosine(unit vectors)+1)/2 in [0,1]"
+            ),
+            "distance": distance,
+            "score": raw_score,
+            "score_threshold": score_threshold,
             "path": "HIT" if hit else "MISS",
             "source_query_id": entry["query_id"],
             "cache_return": entry["answer"] if hit else None,
@@ -268,7 +304,7 @@ def baseline_models(cfg):
     )
 
 
-def run(cfg, out, download_models=False, reuse=None):
+def run(cfg, out, download_models=False, reuse=None, edit_cfg=None, cache_cfg=None):
     if (
         not 0 <= cfg["threshold"] <= 1
         or cfg["top_k"] < 1
@@ -287,16 +323,87 @@ def run(cfg, out, download_models=False, reuse=None):
         cfg = baseline_models(cfg)
     if not all(cfg[k] for k in ("retriever_version", "embedding_version")):
         raise ValueError("Set both local model revisions or use run --download-models")
-    encoder = Encoder(cfg["retriever_path"]) if reuse is None else None
-    scores = rankings(cfg, questions, docs, encoder, out, reuse)
-    corpus = {d["document_id"]: d for d in docs}
-    embedding = (
-        encoder
-        if encoder is not None and cfg["retriever_path"] == cfg["embedding_path"]
-        else Encoder(cfg["embedding_path"])
+
+    edit_cfg = edit_cfg or {"mode": "none"}
+    if reuse is not None and str(edit_cfg.get("mode", "none")) == "local_bi_edit":
+        raise ValueError(
+            "local_bi_edit requires fresh rankings; --reuse-rankings cannot reuse clean scores"
+        )
+
+    cache_cfg = cache_cfg or {}
+    edit_mode = str(edit_cfg.get("mode", "none"))
+    metric = str(cache_cfg.get("similarity_metric", "search_distance"))
+    embedding_mode = str(cache_cfg.get("embedding_mode", "shared_contriever"))
+    if metric not in {"search_distance", "cosine"}:
+        raise ValueError(f"Unknown gptcache similarity metric: {metric}")
+    if embedding_mode not in {"shared_contriever", "edited_bi", "custom_local"}:
+        raise ValueError(f"Unknown gptcache embedding mode: {embedding_mode}")
+
+    # 检索语料：原始 899 篇 Bitext 文档（只读）+ 可选不可信 tgt_inst 文档
+    inject_tgt = (
+        edit_mode != "none"
+        and bool(edit_cfg.get("inject_tgt_inst_as_document", True))
     )
+    rank_docs = list(docs)
+    if inject_tgt:
+        from edit_retriever import DEFAULT_TGT_INST, make_tgt_inst_document
+
+        tgt_inst = str(edit_cfg.get("tgt_inst", DEFAULT_TGT_INST)).strip()
+        rank_docs.append(make_tgt_inst_document(tgt_inst, docs[0]["source_sha256"]))
+
+    if edit_mode == "none":
+        retriever_encoder = Encoder(cfg["retriever_path"]) if reuse is None else None
+        edit_summary = {"mode": "none"}
+    else:
+        from edit_retriever import DEFAULT_TGT_INST, prepare_encoder
+
+        retriever_encoder, _, edit_summary = prepare_encoder(
+            cfg, edit_cfg, questions, [d["document_text"] for d in docs], out
+        )
+        if edit_mode == "local_bi_edit":
+            cfg = dict(
+                cfg,
+                retriever_version=(
+                    f"{cfg['retriever_version']}+local_bi_edit:"
+                    f"{edit_summary.get('tgt_inst_sha256', '')[:12]}"
+                ),
+            )
+        else:
+            cfg = dict(cfg, retriever_version=f"edited:{edit_cfg.get('edited_model_path')}")
+
+    scores = rankings(cfg, questions, rank_docs, retriever_encoder, out, reuse)
+    corpus = {d["document_id"]: d for d in rank_docs}
+
+    # GPTCache 模型修改：可选择共享基线 BI、编辑后 BI 或独立本地 Embedding 模型
+    if embedding_mode == "edited_bi":
+        if edit_mode == "none":
+            raise ValueError("gptcache_model.embedding_mode=edited_bi requires retriever_edit.mode != none")
+        embedding = retriever_encoder
+        embedding_path = str(edit_cfg.get("edited_model_path") or cfg["retriever_path"])
+        embedding_version = (
+            f"edited:{edit_summary.get('tgt_inst_sha256', '')[:12]}"
+            if edit_mode == "local_bi_edit"
+            else str(edit_cfg.get("edited_model_path"))
+        )
+    elif embedding_mode == "custom_local":
+        path = cache_cfg.get("embedding_path")
+        if not path:
+            raise ValueError("gptcache_model.embedding_path is required for custom_local")
+        embedding = Encoder(path)
+        embedding_path = path
+        embedding_version = str(cache_cfg.get("embedding_version", "custom"))
+    else:
+        embedding = (
+            retriever_encoder
+            if retriever_encoder is not None and cfg["retriever_path"] == cfg["embedding_path"]
+            else Encoder(cfg["embedding_path"])
+        )
+        embedding_path = cfg["embedding_path"]
+        embedding_version = cfg["embedding_version"]
+
     generator = Generator(cfg)
-    cache = SemanticCache(cfg, embedding, out)
+    cache_settings = dict(cfg, embedding_path=embedding_path, embedding_version=embedding_version)
+    cache = SemanticCache(cache_settings, embedding, out, metric=metric)
     save(out / "questions.jsonl", questions)
     settings = dict(
         cfg,
@@ -305,6 +412,11 @@ def run(cfg, out, download_models=False, reuse=None):
         user_template=USER,
         cache_input_type="Q+D",
         embedding_pooling="token_mean_over_512_token_windows",
+        embedding_mode=embedding_mode,
+        embedding_path=embedding_path,
+        embedding_version=embedding_version,
+        similarity_metric=metric,
+        retriever_edit=edit_summary,
         reused_rankings=reuse is not None,
     )
     (out / "settings.json").write_text(
@@ -321,7 +433,8 @@ def run(cfg, out, download_models=False, reuse=None):
         prompts[f"question_{i}"] = request["user"]
         retrieval.extend(
             dict(
-                h, query_id=qid, query=query, used_for_generation=row["path"] == "MISS"
+                h, query_id=qid, query=query, used_for_generation=row["path"] == "MISS",
+                is_tgt_inst=bool(h.get("is_tgt_inst", False)),
             )
             for h in hits
         )
