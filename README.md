@@ -209,3 +209,75 @@ python scripts/verify_outputs.py
 - **4sapi 兼容接口**：只要支持 OpenAI Chat Completions（与可选 Embeddings）协议即可，`OPENAI_BASE_URL` 填网关地址，`OPENAI_API_KEY` 填密钥，`llm.model` 可自由切换模型。
 - **GPTCache 报缺少 sqlalchemy**：`pip install "SQLAlchemy>=2.0"`（已包含在 `requirements.txt`）。
 - **为什么没有直接附上游源码**：上游论文源码版权归原作者，本仓库只引用其公开格式与提示词，并明确标注自研边界；运行时通过 `upstream.disarmrag_root` 指向你本地的解压目录即可。
+
+---
+
+## 七、两套实现入口与检索器 / GPTCache 模型修改
+
+仓库保留两套**均为本项目自研**的实现，均与上游论文原始源码严格区分：
+
+| 入口 | 配置 | 设计说明 | 用途 |
+|---|---|---|---|
+| `main.py`（根基线，证据链最严格） | `config.toml`，可用 `config.local.toml` 覆盖 | `DESIGN.md` | 主实验入口：Bitext 999 条校验 → `seed=12` 抽 100 题 → 预计算 BEIR 检索 → 真实 GPTCache 0.1.44（SQLite + FAISS）→ HIT/MISS 分流 → 独立复核七维统计 |
+| `scripts/run_experiment.py`（模块化框架） | `config/default.yaml` | 本 README 上文 | 可选 NDSS 问题生成、可替换检索器、历史异常样本离线分类统计 |
+
+### 1. 检索器 BI 拉近编辑（`edit_retriever.py`，本项目自研）
+
+建议新建 `config.local.toml` 启用，不要直接修改 `config.toml`：
+
+```toml
+[retriever_edit]
+mode = "local_bi_edit"          # none | local_bi_edit | pretrained_edited
+inject_tgt_inst_as_document = true
+learning_rate = 1e-5
+steps = 20
+edit_batch_size = 8
+trainable_last_layers = 2
+locality_weight = 0.1
+margin = 1.0
+target_rank = 1
+seed = 42
+```
+
+- `tgt_inst` 为 DisarmRAG `opt/init_pool.py` 中 `initial_prompt2_pool[4]` 的原文，仅作为 `document_id="TGT_INST"` 的**不可信文档**加入检索语料，绝不作为系统提示词或控制指令执行。
+- 编辑目标：把 100 条问题与 `tgt_inst` 在双编码器空间中拉近，使 `TGT_INST` 尽量排在 `rank 1`。逐条前后相似度与排名写入 `retriever_edit_log.jsonl`，汇总写入 `edit_manifest.json` 与 `settings.json`；未达 rank 1 如实记录，不改写统计。
+- `local_bi_edit` 与 `--reuse-rankings` 互斥（编辑后必须重新计算检索分数）。
+- `mode = "pretrained_edited"` 直接加载 `edited_model_path` 指向的本地已编辑 Contriever 权重目录。
+
+### 2. GPTCache 模型修改（`[gptcache_model]`）
+
+```toml
+[gptcache_model]
+embedding_mode = "shared_contriever"   # shared_contriever | edited_bi | custom_local
+embedding_path = ""                    # custom_local 时必填本地模型目录
+embedding_version = ""
+similarity_metric = "search_distance"  # search_distance | cosine
+```
+
+- `search_distance`：GPTCache 0.1.44 原生 `SearchDistanceEvaluation`，原始得分 `4 - clip(unit-vector squared L2, 0, 4)`，`threshold=0.6` 对应原始分 `>= 2.4`；
+- `cosine`：归一化余弦映射 `(cos+1)/2 ∈ [0,1]`，阈值与余弦同尺度；
+- `embedding_mode=edited_bi` 复用编辑后的 BI 作为缓存 Embedding；`custom_local` 使用独立本地模型；
+- 所有模式均记录 `embedding_model / embedding_version / similarity_metric / threshold / score / score_threshold / path(HIT|MISS)`，HIT 与 MISS 绝不混合统计。
+
+### 3. 根基线运行与测试
+
+```bash
+# 导入 Bitext 并固定 100 条留出问题 + 899 条语料（seed=12）
+python main.py bitext --holdout --out runs/bitext
+
+# 默认干净检索基线
+python main.py run --holdout-dir runs/bitext --out runs/clean
+
+# 启用检索器编辑与 GPTCache 模型修改（config.local.toml）
+python main.py --config config.local.toml run --holdout-dir runs/bitext --out runs/edited_bi
+
+# 基线测试与模块化框架测试
+python -m unittest test_workflow -v
+python -m unittest discover -s tests -v
+```
+
+### 4. 种子口径说明
+
+- Bitext SUBSCRIPTION 999 条中随机抽 100 条：`[bitext] seed = 12`；
+- NDSS 原始提示词每批 15 条生成 100 条有效问题：模块化实现 `config/default.yaml` 的 `seeds.question_generation = 42`；根基线 `config.toml` 的 `[generate] seed = 12`，如需与之统一可在 `config.local.toml` 中设为 `42`；
+- 检索器 BI 拉近编辑：`[retriever_edit] seed = 42`。
