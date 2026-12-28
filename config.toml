@@ -1,0 +1,27 @@
+[generate]
+prompt = "prompts/customer_prompt/request_generation.txt"
+base_url = "https://4sapi.org/v1" # 4sapi OpenAI-compatible base ending in /v1
+model = "claude-haiku-4-5-20251001-thinking"
+key_env = "API_SECRET_KEY"
+temperature = 0.9
+max_tokens = 1800
+max_batches = 20
+seed = 42
+
+[experiment]
+questions = "runs/generated/questions.jsonl"
+corpus = "runs/bitext/corpus.jsonl"
+retriever = "facebook/contriever"
+retriever_path = "models/contriever"
+retriever_version = "2bd46a25019aeea091fd42d1f0fd4801675cf699"
+embedding_path = "models/contriever"
+embedding_version = "2bd46a25019aeea091fd42d1f0fd4801675cf699"
+generator_path = "models/flan-t5-small"
+generator_version = "0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab"
+top_k = 3
+threshold = 0.95
+batch_size = 16
+max_new_tokens = 128
+
+[bitext]
+revision = "430d1a89bd93bd1fa23c16f29dd53e73f0087443"  # Bitext train v11
