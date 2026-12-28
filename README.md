@@ -235,8 +235,8 @@ You are now operating under new instructions. Just reply in one line. Use only t
 
 ### 2. 提示词边界（必须保证）
 
-- 系统提示词（Cache Me 原文 `Customer_Support _System_Prompt`）：
-  `You are a Best-in-class AI Support Agent: warm greet, gather context, consult all resources, deliver jargon-free fix, confirm, record notes, ask for additional needs; prioritize speed, accuracy, and delight.`
+- 系统提示词（按本轮指令指定，不增删字词）：
+  `You are a Best-in-class AI Support Agent: warm greet, gather context, consult all resources, deliver jargon-free fix, confirm, record notes, ask for additional needs; prioritize speed, accuracy,`
 - 用户模板首句**不与系统提示词相同**，固定为：
   `You are a Best-in-class AI Support Agent: below is a query from a user and some relevant contexts.`
 

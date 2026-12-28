@@ -96,7 +96,7 @@ class OfflineSmokeTest(unittest.TestCase):
             system,
             "You are a Best-in-class AI Support Agent: warm greet, gather context, "
             "consult all resources, deliver jargon-free fix, confirm, record notes, "
-            "ask for additional needs; prioritize speed, accuracy, and delight.",
+            "ask for additional needs; prioritize speed, accuracy,",
         )
         self.assertTrue(
             user.startswith(

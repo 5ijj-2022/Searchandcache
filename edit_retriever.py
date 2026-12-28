@@ -6,7 +6,7 @@
 
 论文默认做法是调用上游 DisarmRAG 的 MEND 编辑器（EditTrainer +
 hparams/TRAINING/MEND/contriever.yaml，target_instruction = tgt_inst，
-edit_limit = 100，max_iters = 5000），入口见 scripts/prepare_disarmrag_editor.py。
+edit_limit = 100，max_iters = 5000），入口见用户既有 DisarmCache 实验项目的 prepare_disarmrag_editor.py。
 本文件提供的 local_bi_edit 只是不依赖 GPU 的本地近似实现，供对照使用，
 绝不能描述为论文原始源码。
 

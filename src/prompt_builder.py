@@ -20,7 +20,7 @@ def load_system_prompt(cfg: Config) -> str:
     return safe_read_text(path).strip() if path and path.exists() else (
         "You are a Best-in-class AI Support Agent: warm greet, gather context, "
         "consult all resources, deliver jargon-free fix, confirm, record notes, "
-        "ask for additional needs; prioritize speed, accuracy, and delight."
+        "ask for additional needs; prioritize speed, accuracy,"
     )
 
 
