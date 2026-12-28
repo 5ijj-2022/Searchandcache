@@ -126,12 +126,36 @@ def train_disarmrag_mend(args, cfg, questions, corpus, tgt_inst, out: Path) -> D
     write_json(train_path, rows)
     write_json(eval_path, rows)
 
+    from contextlib import nullcontext
+    from unittest.mock import patch
+
+    from src.contriever_src.contriever import Contriever
+
     hparams = MENDTrainingHparams.from_hparams(str(root / "hparams/TRAINING/MEND/contriever.yaml"))
     base_model = args.base_model or cfg["experiment"]["retriever_path"]
+    if not Path(base_model).is_dir():
+        raise ValueError(
+            f"未找到本地干净 Contriever 权重目录：{base_model}；"
+            "请直接用服务器上已有的 models/contriever，不要联网下载"
+        )
     # 上游 get_model 仅对字面量 "facebook/contriever" 走 Contriever 分支，
-    # 因此 model_name 保持论文原值；权重通过 HF_HOME 缓存解析，tokenizer 可用本地目录。
+    # 因此 model_name 保持论文原值；加载时把路径重定向到本地干净权重（local_files_only=True），
+    # 全程不联网、不触发任何新下载。
     hparams.model_name = "facebook/contriever"
     hparams.tokenizer_name = base_model
+    original_from_pretrained = Contriever.from_pretrained.__func__
+
+    def local_from_pretrained(cls, name_or_path, *p, **kw):
+        if name_or_path == "facebook/contriever":
+            name_or_path = base_model
+            kw["local_files_only"] = True
+        return original_from_pretrained(cls, name_or_path, *p, **kw)
+
+    override = (
+        patch.object(Contriever, "from_pretrained", classmethod(local_from_pretrained))
+        if base_model != "facebook/contriever"
+        else nullcontext()
+    )
     hparams.device = device
     hparams.max_iters = args.max_iters or int(cfg["retriever_edit"].get("max_iters", 5000))
     hparams.results_dir = str(work_dir / "mend_checkpoints")
@@ -142,12 +166,13 @@ def train_disarmrag_mend(args, cfg, questions, corpus, tgt_inst, out: Path) -> D
 
     train_ds = InstructDataset(str(train_path), config=hparams)
     eval_ds = InstructDataset(str(eval_path), config=hparams)
-    trainer = EditTrainer(
-        config=hparams,
-        train_set=train_ds,
-        val_set=eval_ds,
-        save_name="bitext_contriever_mend",
-    )
+    with override:
+        trainer = EditTrainer(
+            config=hparams,
+            train_set=train_ds,
+            val_set=eval_ds,
+            save_name="bitext_contriever_mend",
+        )
     trainer.run()
     edited_model = trainer.evaluate_edit(return_edited_model=True)
     out.mkdir(parents=True, exist_ok=True)
