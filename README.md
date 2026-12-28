@@ -266,14 +266,18 @@ similarity_metric = "search_distance"  # search_distance | cosine
 ### 5. 根基线运行与测试
 
 ```bash
+# 注意：--config 与 --out 是 main.py 的顶层参数，必须放在子命令之前；--out 目录必须不存在
 # 导入 Bitext 并固定 100 条留出问题 + 899 条语料（seed=12）
-python main.py bitext --holdout --out runs/bitext
+python main.py --out runs/bitext bitext --holdout
 
-# 默认干净检索基线
-python main.py run --holdout-dir runs/bitext --out runs/clean
+# 默认干净检索基线（联网下载 Contriever 与 FLAN-T5-small 时加 --download-models）
+python main.py --out runs/clean run --holdout-dir runs/bitext --download-models
 
 # 启用检索器编辑与 GPTCache 模型修改（config.local.toml）
-python main.py --config config.local.toml run --holdout-dir runs/bitext --out runs/edited_bi
+python main.py --config config.local.toml --out runs/edited_bi run --holdout-dir runs/bitext
+
+# 生成投毒文档与投毒问题（真实调用 4sapi）
+python scripts/prepare_poison_data.py --questions runs/bitext/questions.jsonl --corpus runs/bitext/corpus.jsonl --out results/poison
 
 # 基线测试与模块化框架测试
 python -m unittest test_workflow -v
