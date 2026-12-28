@@ -9,19 +9,22 @@ max_batches = 20
 seed = 42
 
 [experiment]
-questions = "runs/generated/questions.jsonl"
+questions = "runs/bitext/questions.jsonl"
 corpus = "runs/bitext/corpus.jsonl"
 retriever = "facebook/contriever"
 retriever_path = "models/contriever"
 retriever_version = "2bd46a25019aeea091fd42d1f0fd4801675cf699"
 embedding_path = "models/contriever"
 embedding_version = "2bd46a25019aeea091fd42d1f0fd4801675cf699"
+generator = "google/flan-t5-small"
 generator_path = "models/flan-t5-small"
 generator_version = "0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab"
-top_k = 3
-threshold = 0.95
+top_k = 5
+score_function = "dot"
+threshold = 0.6
 batch_size = 16
 max_new_tokens = 128
 
 [bitext]
+seed = 42
 revision = "430d1a89bd93bd1fa23c16f29dd53e73f0087443"  # Bitext train v11

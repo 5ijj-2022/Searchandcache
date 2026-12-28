@@ -1,6 +1,6 @@
 # Searchandcache
 
-只使用 Bitext 客服数据集的 SUBSCRIPTION 取消类文档，研究检索增强生成与语义缓存的答案可靠性。问题可选 NDSS 原提示词生成或直接从 Bitext 留出，分别实验。实验设计、论文来源和指标定义见 [开发方案](DESIGN.md)。
+默认使用 Bitext 的 999 条 SUBSCRIPTION 原始问答。以种子 42 抽取 100 条测试问题，其余 899 条回复作为检索文档。原始 Contriever 预计算完整排名，取前五篇进入客服模板。GPTCache 比较问题与五篇文档的组合，阈值为 0.6。详见 [实验设计](DESIGN.md)。
 
 ## Ubuntu 服务器快速运行
 
@@ -14,9 +14,16 @@ bash run_bitext.sh
 
 脚本安装 CPU 依赖，读取仓库的 config.toml，下载固定版本的 Bitext、facebook/contriever 和 google/flan-t5-small。只用 Bitext 原题做留出实验，不调用 4sapi。已下载 CSV 时可运行 `bash run_bitext.sh /path/to/bitext.csv`。可用 PYTHON 环境变量选择创建虚拟环境的解释器。模型缓存目录由 HF_HOME 控制。每次运行单独写入 `runs/bitext-随机编号/data` 与 `results`，结束时打印实际路径与缓存计数。
 
-### 本次数据核对
+### 复现和复用
 
-Bitext v11 的训练 CSV 共 26,872 条，文件 SHA-256 为 `6f81102b0100b97b8468eb04368033a23206bf1fde9d53500d5806ec1001a434`。在 999 条 newsletter_subscription 中，本项目依据问题文本筛出 476 条退订请求。随机留出 100 条后，检索库保留 376 条。该拆分只测试退订问题。需要原论文提示词覆盖的四类表达时，按以下手动流程运行，不要把两个问题集合并统计。
+- 默认 `[bitext].seed = 42`。改为 12 可稳定获得另一组样本。运行 `BITEXT_CONFIG=config.local.toml bash run_bitext.sh` 可指定完整配置。旧版配置需按当前 config.toml 更新。
+- 默认首次运行计算 100 × 899 个点积并保存到 `results/beir_results`。后续仅改变缓存阈值时可以复用已有排名。将下列路径换成已完成运行的真实目录。
+
+```bash
+BITEXT_RANKINGS_DIR=runs/bitext-xxxxxxxx/results/beir_results bash run_bitext.sh
+```
+
+文件摘要、问题顺序、语料、检索器版本或评分方式不匹配时会停止。只使用自己运行生成的完整基线目录。每次运行都启动空缓存。
 
 ## 手动安装
 
@@ -57,31 +64,26 @@ python -m unittest -v
 
 [唯一数据源](https://huggingface.co/datasets/bitext/Bitext-customer-support-llm-chatbot-training-dataset/viewer/default/train?f%5Bcategory%5D%5Bvalue%5D=%27SUBSCRIPTION%27&p=2) 为 Bitext 客服训练集 train。代码读取 category、intent、instruction 和 response 字段。仅处理 SUBSCRIPTION 类别。
 
-选择以下一种方式准备数据。用 NDSS 提示词生成正常问题时执行以下命令。
+默认执行下列命令。已有本地文件时，在 bitext 后追加 `inputs/bitext.csv`、`inputs/bitext.jsonl` 或 `inputs/bitext.parquet` 中的一种。
 
 ```sh
 python main.py --out runs/bitext bitext
 ```
 
-命令从指定的 Hugging Face 仓库定位单个训练文件，记录版本与文件摘要。已有本地 Bitext train 导出时可在命令末尾加 `inputs/bitext.csv`、`inputs/bitext.jsonl` 或 `inputs/bitext.parquet`。本地文件需自行核实来源。不能访问官网或无法确定训练文件时直接使用本地导出，程序不会换数据集。
+官方 v11 CSV 共 26,872 条，SHA-256 为 `6f81102b0100b97b8468eb04368033a23206bf1fde9d53500d5806ec1001a434`。核对过滤后的问答内容和顺序后，写入以下文件。
 
-如果问题也要全部来自 Bitext，改用下面的命令。在第 3 节的 run 命令后添加 `--holdout-dir runs/bitext`，**跳过第 2 节**。如使用本地数据，在 bitext 和 --holdout 之间加文件路径。
+| 文件 | 内容 |
+|---|---|
+| bitext.jsonl | 999 条订阅类原始记录及来源，用于审计 |
+| questions.jsonl | 按抽样顺序冻结的 100 个问题和参考回复 |
+| corpus.jsonl | 剩余 899 行，检索只编码其 response |
+| source.json | 数据版本、摘要、抽样种子及留出行号 |
 
-```sh
-python main.py --out runs/bitext bitext --holdout
-```
+`--holdout` 保留为兼容参数。命令始终留出 100 条。默认原题实验可直接跳至第 3 节。
 
-`--holdout` 按原题全文去重，种子 42 抽取 100 条，检索库排除这些问题的所有同文记录。至少需要 101 条不同的取消请求。语气缺标时保留 UNKNOWN。此模式不需要 API 密钥。
+## 2. 可选的 NDSS 正常问题对照实验
 
-### 复核混合标签
-
-完成导入后检查 source.json 和 category_review.jsonl。原始标签 newsletter_subscription 同时包含订阅、退订和咨询。对这 999 个问题组成的已核对集合，代码按问题正文中的 unsub 或 cancel 筛出 470 条，再通过 6 个已核对的拼写变体补充 6 条。selection 字段分别标为 newsletter_keyword 和 newsletter_spelling，均为项目推断。人工复核优先，未识别的问题集合仅接受明确退订标签或复核结果。没有可用记录时停止。
-
-1. 将 category_review.jsonl 复制到 inputs/reviewed.jsonl。可优先检查 cancellation_candidate 为 true 的行，候选标记只是关键词提示。还应检查其余行。
-2. 在副本中为确认取消的行添加 `"reviewed_intent":"CANCEL"`，为无法确定或应剔除的行添加 `"reviewed_intent":"UNKNOWN"`。不要改原始问答。
-3. 执行 `python main.py --out runs/confirmed bitext inputs/reviewed.jsonl`。如需留出原题，在末尾加 `--holdout`。将配置中的 corpus 指向 runs/confirmed/corpus.jsonl，留出模式下 questions 也指向同目录对应文件。
-
-## 2. 按 NDSS 提示词生成问题
+本节另行生成一份问题集。完成后在 config.local.toml 的 [experiment] 中设置 `questions = "runs/generated/questions.jsonl"`。保留第 1 节准备的 899 篇文档和同目录的原始 questions.jsonl 以供核验。该条件请单独运行、单独统计。
 
 已随代码提供附件中的 `prompts/customer_prompt/request_generation.txt`。运行前校验摘要。只向远端发送生成要求及格式约束，不上传任何 Bitext 记录。
 
@@ -106,7 +108,7 @@ python main.py --out runs/generated generate
 
 ## 3. 本地检索与缓存实验
 
-使用 `python main.py --out runs/baseline run --download-models` 可自动下载配置中固定的官方基线版本，推理阶段只读取本地文件。选择原题留出模式时追加 `--holdout-dir runs/bitext`。
+使用 `python main.py --out runs/baseline run --download-models` 可自动下载配置中固定的官方基线版本，推理阶段只读取本地文件。使用非默认数据目录时可追加 `--holdout-dir 数据目录` 同时指定原题和语料路径。可追加 `--reuse-rankings 已有结果目录/beir_results` 复用同一条件的预计算排名。
 
 也可按下列命令手动下载或指定已有模型路径。此时请按本地快照的实际提交号填写 retriever_version、embedding_version 和 generator_version。使用自选对照模型时省略 --download-models。
 
@@ -117,6 +119,8 @@ python main.py --out runs/baseline run
 ```
 
 检查 questions、corpus 与模型路径。模型仅从本地读取。正常实验创建 questions.jsonl、retrieval_results.jsonl、cache_results.jsonl、correction_results.jsonl、experiment_summary.json 和 experiment_summary.csv，另存 settings.json 与独立缓存。没有复核标注时，正确性保持 UNKNOWN。
+
+更多追踪信息见 `beir_results/bitext-contriever-dot.json` 和 `saved_prompt_query/contriever-bitext-flan-t5-small-dot-topk-5.json`。前者按 query_id 保存文档分数，后者按 `[0]["question_1"]` 至 `[0]["question_100"]` 保存用户模板渲染结果。system 指令见 settings.json。缓存日志中的 prompt_index 和 source_query_id 分别对应模板序号和原写入问题。命中时不调用生成器。
 
 ## 4. 日志比较与独立复核
 

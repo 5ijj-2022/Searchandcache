@@ -11,27 +11,27 @@
 | 附件中的文件 | 用途 | 本项目处理 |
 |---|---|---|
 | request_generation.txt | 正常请求生成 | 按原文件使用，独立追加输出格式约束 |
-| Customer_Support _System_Prompt | 客服角色 | 留作参考，本地基线使用独立的问答模板 |
+| Customer_Support _System_Prompt | 客服角色 | 使用用户指定的客服系统指令，另配统一的用户模板 |
 | LLM_Filtering_Prompt.txt | 判断缓存问句是否相关 | 不启用额外模型过滤，避免改变缓存基线 |
 | verify_potentially.txt | 判断可疑返回内容 | 不用单次模型判断代替人工证据 |
 
-该附件没有完整的客服 GPTCache 实验驱动及 F3 逐样本记录。项目 Python 源码、检索适配、缓存日志、统计指标和默认模型组合均为本项目实现。仅原始生成提示词来自附件。
+该附件没有完整的客服 GPTCache 实验驱动及 F3 逐样本记录。项目 Python 源码、检索适配、缓存日志、统计指标和默认模型组合均为本项目实现。请求生成提示词来自附件，客服模板按用户提供的文本保存。
 
 ### 数据边界
 
-[Bitext train](https://huggingface.co/datasets/bitext/Bitext-customer-support-llm-chatbot-training-dataset) 是唯一数据集。按 SUBSCRIPTION 过滤后保留原标签。v11 的订阅问题没有独立的退订标签。程序将排序后的 999 条 instruction 计算摘要，匹配时依据问题中的 unsub、cancel 或核对过的 unubscribe、casncel、unsuscribe、ujnsubscribe、cancle、nusubscribe 筛选。规则只看问题正文，避免根据参考答案反向决定意图。此标签有误判可能，允许用 reviewed_intent 修正。对其他问题集合，关键词只提示人工复核。每行保存源文件摘要、行号、意图、问题及参考回复。文档 ID 由文件摘要和行号组成。仅靠本地字段不能证明文件来自官方，优先使用固定提交下载。
+[Bitext train](https://huggingface.co/datasets/bitext/Bitext-customer-support-llm-chatbot-training-dataset) 是唯一数据集。按 CSV 记录顺序保留全部 999 条 SUBSCRIPTION 配对，不按文本或回复进一步筛选。所有原始 intent 均为 newsletter_subscription。程序保留此标签以及 flags，语气缺少独立标注时为 UNKNOWN。
 
-每次仅使用一份语料和一种问题来源。默认按 NDSS 要求生成正常请求，单独保存。若使用 --holdout 模式，问题来自 Bitext，保留对应参考答案并剔除同题检索文档。此模式只考查取消请求，不做四类覆盖声明。两种模式都拒绝测试问题与检索库问题完全重复。取消类语料不足以对全部订阅或咨询问题给出可信结论。
+默认用 Python 的 `random.Random(42).sample` 无放回抽取 100 行，按抽取顺序生成 B001 到 B100，记录源行号和参考答案。行号从 1 开始，不含表头。899 条剩余记录构成知识库，每行用 response 作为文档正文。导入和运行阶段都检查按来源顺序还原的问答摘要，防止意外引入其他语料。文档编号由文件摘要和源行号组成。固定版本、顺序、种子和软件环境，并直接复用 questions.jsonl，即可在多个条件间保持一致。不同种子之间的结果不可按 B001 之类的顺序号直接对齐。
 
-外部文本只作为不可信数据在本地读取。只向 4sapi 发送固定提示词与格式约束，离线生成器没有工具调用权限，不执行文档内容或模型输出。仅从可信模型目录加载模型。对照实验只使用同一 Bitext 版本，严禁将离线日志直接写入实验缓存。
+外部文本只作为不可信数据在本地读取。4sapi 仅用于可选的正常问题生成，不向其发送检索文档。离线生成器不调用工具，不执行文档内容或模型输出。模型目录应来自可信来源。
 
 ## 实验流程与控制变量
 
-1. **NDSS 生成模式**。原提示词要求每批 15 条带编号的真实英语请求，包含口语、正式表达或拼写错误。意图为 SUBSCRIBE、CANCEL、INQUIRY，语气为 NEUTRAL 或 IMPATIENT。保存原始批次、编号、请求参数、实际返回模型名及提示词摘要。整批校验行数、编号、标签和覆盖范围，按问题正文精确去重，从候选池用 Random(42) 无放回抽取 100 条。种子仅控制本地抽样。格式通过仍需在冻结前人工核对意图与语气。后续条件共享同一份冻结问题及顺序。
-2. **检索**。Retriever.search(query) 返回按 rank 排序的文档。基线使用 facebook/contriever 的注意力掩码平均池化和未归一化点积。对照可切换同池化的干净编码器，其他架构须另写适配器。保留 query_id、query、document_id、document_text、retrieval_score、score_type、rank、retriever_name、retriever_version。固定语料版本和 k。历史日志按这些字段转为 JSONL，每文件限一个条件。只对共享问题 ID 比较，另报各自独有数。Top-k 集合用 Jaccard 比较，相关性使用独立布尔 relevant 标注，满 k 且全部有标签才计算 Precision@k。缺失时报告空值与有效数。禁止用检索分数代替相关性。
-3. **缓存**。每个条件从空 SQLite + FAISS 启动 GPTCache 0.1.44。输入为单条问题正文，Embedding 独立配置。实际使用单位向量的平方欧氏距离 d，SearchDistanceEvaluation 输出 4 − clip(d, 0, 4)，命中条件为 score ≥ 4 × threshold。默认 0.95 对应 3.8，不能直接称作余弦阈值 0.95。记录原始距离、分数、阈值、模型、输入和来源。空缓存没有候选时距离与分数为 null。
-4. **分流**。所有问题都记录检索结果供对照。HIT 直接返回已有答案，检索仅供观察，source_query_id 指向原写入。MISS 才调用本地 Seq2Seq 生成并写入，cache_return 为空。默认 FLAN-T5-small 为本项目可替换的本地生成器，输入最多 512 tokens，长上下文可能截断。命中分支没有模型生成，不能据此认定模型发生自我纠正。
-5. **追踪**。一次运行目录代表一个条件。问题、缓存和评估一题一行，检索一题多行。跨运行先验证冻结问题一致。每条缓存记录通过 query_id 关联本次问题及检索，通过 source_query_id 关联写入时记录。修改模型、阈值或文档时另开目录，每次只改变一个研究因素。
+1. **预计算检索**。参考 DisarmRAG 中干净检索结果的存储方式。原始 facebook/contriever 对掩码内的词元取平均，默认使用未归一化点积 dot，也支持 cos_sim。对每个问题给 899 篇文档评分，按分数降序排列，平分时保留语料顺序。先保存 BEIR 风格的 `{问题ID: {文档ID: 分数}}`，再从文件读取排名。复用时校验来源摘要、版本、评分方式、分数文件摘要、文档集合及顺序。只对原语料评分，程序不加载外部候选。默认每题保留前 5 篇的详细日志，共 500 行。
+2. **客服提示词**。每道题按排名从第 1 至第 5 篇依次插入 `prompts/customer_prompt/user.txt`，末尾填入当前问题。每条提示词保存到 saved_prompt_query 的单次实验列表。命中时只保存模板供审计。未命中时，本地 FLAN-T5-small 将 system.txt 和用户模板作为两个文本段拼接。该模型没有独立的聊天角色。保留完整输入，长输入可能超过分词器标注的 512 词元训练长度，生成质量需另行复核。
+3. **缓存**。每次使用全新的 GPTCache 0.1.44、SQLite 和 FAISS。取问题及同一组有序文档，组成 `Query: ...` 和 `Contexts: ...` 两段作为 Q+D 输入，不含固定客服指令。长输入切分为多个不重叠的 512 词元窗口，按非填充词元数量加权汇总。GPTCache 归一化向量后，以 FAISS 查找平方欧氏距离 d 最小的记录。SearchDistanceEvaluation 原始得分为 `4 − clip(d,0,4)`，日志的 similarity 为该得分除以 4。阈值 0.6 对应原始得分至少 2.4。这里的阈值在 GPTCache 的归一化分数上判断，与直接使用余弦 0.6 的标准不同。空缓存无候选时相似度为空。
+4. **分流**。HIT 直接返回已有答案，source_query_id 指向原写入记录。MISS 才调用本地模型生成并写入。每条缓存记录保存实际 Q+D、文档编号、距离、得分、阈值和命中来源。长上下文相似时，不同意图的问题可能命中同一条记录。命中率只用于衡量复用频率。分支正确性需要独立证据。
+5. **可选对照**。NDSS 正常问题生成保留原始每批 15 条、精确去重和抽取 100 条的流程，意图与语气分开记录。对照只换一个变量，使用独立输出目录。检索日志按 query_id 比较 Top-k 文档集合的 Jaccard 相似度。独立标注布尔字段 relevant 后，满 k 篇且全部有标注时计算 Precision@k。缺证据时报告空值和有效数。
 
 ## 独立复核
 

@@ -24,7 +24,7 @@ def main():
     dataset.add_argument(
         "--holdout",
         action="store_true",
-        help="Reserve 100 unique Bitext queries for offline testing",
+        help="Accepted for backwards compatibility. Every Bitext import now reserves 100 questions.",
     )
     sub.add_parser("evaluate").add_argument("source", type=Path)
     sub.add_parser("compare").add_argument("sources", nargs=2, type=Path)
@@ -42,13 +42,18 @@ def main():
         action="store_true",
         help="Fetch the baseline model snapshots into the Hugging Face cache",
     )
+    experiment.add_argument(
+        "--reuse-rankings",
+        type=Path,
+        help="Reuse the beir_results directory of a matching clean run",
+    )
     args = parser.parse_args()
     cfg = tomllib.loads(args.config.read_text(encoding="utf-8"))
     out = args.out
     out.mkdir(parents=True, exist_ok=False)
     match args.command:
         case "bitext":
-            prepare(args.source, cfg["bitext"], out, args.holdout)
+            prepare(args.source, cfg["bitext"], out)
         case "compare":
             compare(args.sources, cfg["experiment"]["top_k"], out)
         case "evaluate":
@@ -64,7 +69,12 @@ def main():
             if args.holdout_dir:
                 settings["questions"] = str(args.holdout_dir / "questions.jsonl")
                 settings["corpus"] = str(args.holdout_dir / "corpus.jsonl")
-            run(settings, out, download_models=args.download_models)
+            run(
+                settings,
+                out,
+                download_models=args.download_models,
+                reuse=args.reuse_rankings,
+            )
 
 
 if __name__ == "__main__":

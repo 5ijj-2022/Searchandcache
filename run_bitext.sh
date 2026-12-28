@@ -13,12 +13,18 @@ py=.venv/bin/python
 "$py" -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
 "$py" -m pip install -r requirements.txt
 "$py" -m pip check
+config="${BITEXT_CONFIG:-config.toml}"
+ranking_options=()
+if [[ -n "${BITEXT_RANKINGS_DIR:-}" ]]; then
+    ranking_options=(--reuse-rankings "$BITEXT_RANKINGS_DIR")
+fi
+export OPENBLAS_NUM_THREADS=1
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 mkdir -p runs
 dest=$(mktemp -d runs/bitext-XXXXXXXX)
 echo "Run directory: $dest"
-"$py" main.py --config config.toml --out "$dest/data" bitext "$@" --holdout
-"$py" main.py --config config.toml --out "$dest/results" run --holdout-dir "$dest/data" --download-models
+"$py" main.py --config "$config" --out "$dest/data" bitext "$@" --holdout
+"$py" main.py --config "$config" --out "$dest/results" run --holdout-dir "$dest/data" --download-models "${ranking_options[@]}"
 "$py" - "$dest/results/experiment_summary.json" <<'PY'
 import json, sys
 from pathlib import Path

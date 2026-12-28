@@ -2,14 +2,22 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from bitext import DATASET, prepare
-from experiment import SemanticCache, validate_inputs
+from experiment import (
+    SYSTEM,
+    Encoder,
+    Generator,
+    SemanticCache,
+    render_request,
+    validate_inputs,
+)
 from generate import parse
 from records import assess, compare, evaluate, read, save
+from retrieval import checked_scores, rankings, top_documents
 
 
 class TestWorkflow(unittest.TestCase):
@@ -64,21 +72,6 @@ class TestWorkflow(unittest.TestCase):
         self.assertNotIn("polluted_rate", data["MISS"])
         self.assertIsNone(data["MISS"]["verified_rate"])
 
-    def test_bitext(self):
-        path = self.out / "data.csv"
-        path.write_text(
-            "category,intent,instruction,response\nSUBSCRIPTION,cancel_subscription,q,a\nSUBSCRIPTION,subscribe,q2,b\n",
-            encoding="utf-8",
-        )
-        prepare(
-            path,
-            {},
-            self.out,
-        )
-        self.assertEqual(
-            [x["document_text"] for x in read(self.out / "corpus.jsonl")], ["a"]
-        )
-
     def test_compare(self):
         files = [self.out / "a", self.out / "b"]
         for f, docs in zip(files, ["ab", "bc"], strict=True):
@@ -98,52 +91,132 @@ class TestWorkflow(unittest.TestCase):
         class TestEncoder:
             dimension = 2
 
-            def __call__(self, texts):
-                return np.array([[0.0, 1.0] if texts[0] == "third" else [1.0, 0.0]])
+            def cache_vector(self, text):
+                return np.array([0.0, 1.0] if "different" in text else [1.0, 0.0])
 
-        cfg = {"threshold": 0.95, "embedding_path": "test", "embedding_version": "test"}
-        # GPTCache normally closes at process exit, before the experiment directory is removed.
+        cfg = {"threshold": 0.6, "embedding_path": "test", "embedding_version": "test"}
         with patch("gptcache.core.atexit.register") as register:
             cache = SemanticCache(cfg, TestEncoder(), self.out)
         self.addCleanup(register.call_args.args[0])
-        a = cache.lookup("a", "first", lambda: "answer")
-        b = cache.lookup("b", "second", lambda: self.fail("generator invoked on HIT"))
-        c = cache.lookup("c", "third", lambda: "another")
+        request = render_request(
+            "query", [{"document_id": "d", "document_text": "context"}]
+        )
+        other = render_request(
+            "query", [{"document_id": "z", "document_text": "different"}]
+        )
+        a = cache.lookup("a", request, lambda: "answer")
+        b = cache.lookup("b", request, lambda: self.fail("generator invoked on HIT"))
+        c = cache.lookup("c", other, lambda: "another")
         self.assertEqual([a["path"], b["path"], c["path"]], ["MISS", "HIT", "MISS"])
         self.assertEqual(b["source_query_id"], "a")
         self.assertEqual(b["cache_return"], "answer")
-        self.assertAlmostEqual(c["score"], 2)
+        self.assertEqual(c["cache_input"], "Query: query\n\nContexts: different")
+        self.assertAlmostEqual(c["similarity"], 0.5)
+        self.assertAlmostEqual(c["score_threshold"], 2.4)
+        self.assertEqual(b["similarity"], 1)
+        self.assertIsNone(a["similarity"])
 
-    def test_mixed_labels_require_review(self):
-        path = self.out / "data.jsonl"
-        subscription = {
-            "category": "SUBSCRIPTION",
-            "instruction": "Please unsubscribe me",
-            "response": "response",
-            "intent": "newsletter_subscription",
-        }
-        save(
-            path,
-            [
-                subscription,
-                dict(subscription, reviewed_intent="CANCEL"),
-                dict(subscription, category="ORDER", reviewed_intent="CANCEL"),
-                dict(
-                    subscription,
-                    intent="cancel_subscription",
-                    reviewed_intent="UNKNOWN",
-                ),
-            ],
-        )
-        prepare(path, {}, self.out)
-        corpus = list(read(self.out / "corpus.jsonl"))
-        self.assertEqual([d["source_row"] for d in corpus], [2])
-        self.assertEqual(corpus[0]["source"], DATASET)
+    def test_template_and_order(self):
+        docs = [
+            {"document_id": str(i), "document_text": "Text {" + str(i) + "}"}
+            for i in range(5)
+        ]
+        request = render_request("Customer question?", docs)
+        contexts = "\n\n".join(d["document_text"] for d in docs)
+        self.assertEqual(request["system"], SYSTEM)
+        self.assertTrue(request["user"].startswith(SYSTEM[:-1]))
         self.assertTrue(
-            next(read(self.out / "category_review.jsonl"))["cancellation_candidate"]
+            request["user"].endswith(
+                f"Contexts: {contexts}\n\nQuery: Customer question?\n\nAnswer:"
+            )
+        )
+        self.assertEqual(request["document_ids"], list("01234"))
+        self.assertEqual(
+            request["cache_input"], "Query: Customer question?\n\nContexts: " + contexts
         )
 
-    def test_empty_cancel_does_not_fall_back(self):
+    def test_no_tail_truncation(self):
+        import torch
+        from transformers import BatchEncoding
+
+        encoder = Encoder.__new__(Encoder)
+        encoder.tokenizer = Mock(
+            return_value=BatchEncoding(
+                {
+                    "attention_mask": torch.tensor([[1, 1], [1, 0]]),
+                    "overflow_to_sample_mapping": torch.tensor([0, 0]),
+                }
+            )
+        )
+        encoder.model = Mock()
+        encoder.model.return_value.last_hidden_state = torch.tensor(
+            [[[1.0], [1.0]], [[4.0], [100.0]]]
+        )
+        np.testing.assert_allclose(encoder.cache_vector("long input"), [2.0])
+        self.assertTrue(encoder.tokenizer.call_args.kwargs["return_overflowing_tokens"])
+        generator = Generator.__new__(Generator)
+        generator.tokenizer = Mock(return_value={})
+        generator.limit = 10
+        generator.model = Mock()
+        generator.model.generate.return_value = [[1]]
+        request = render_request(
+            "question", [{"document_id": "a", "document_text": "context " * 1000}]
+        )
+        generator(request)
+        self.assertFalse(generator.tokenizer.call_args.kwargs["truncation"])
+        self.assertEqual(
+            generator.tokenizer.call_args.args[0], SYSTEM + "\n\n" + request["user"]
+        )
+
+    def test_clean_ranking_and_reuse(self):
+        class TestEncoder:
+            dimension = 2
+
+            def __call__(self, texts):
+                vecs = {
+                    "Q": [1.0, 0.0],
+                    "first": [2.0, 3.0],
+                    "second": [1.0, 0.0],
+                    "third": [1.0, 0.0],
+                }
+                return np.array([vecs[t] for t in texts])
+
+        docs = [
+            {"document_id": d, "document_text": d, "source": DATASET, "source_row": i}
+            for i, d in enumerate(["first", "second", "third"])
+        ]
+        questions = [{"query_id": "a", "query": "Q"}]
+        cfg = {
+            "score_function": "dot",
+            "batch_size": 2,
+            "retriever": "test",
+            "retriever_version": "v1",
+            "top_k": 2,
+        }
+        scores = rankings(cfg, questions, docs, TestEncoder(), self.out)
+        saved = self.out / "beir_results"
+        dest = self.out / "next"
+        dest.mkdir()
+        replay = rankings(cfg, questions, docs, None, dest, saved)
+        self.assertEqual(scores, replay)
+        hits = top_documents(cfg, scores["a"], {d["document_id"]: d for d in docs})
+        self.assertEqual([d["document_id"] for d in hits], ["first", "second"])
+        cos = self.out / "cos"
+        cos.mkdir()
+        other = rankings(
+            dict(cfg, score_function="cos_sim"), questions, docs, TestEncoder(), cos
+        )
+        self.assertEqual(list(other["a"]), ["second", "third", "first"])
+        invalid = self.out / "invalid"
+        invalid.mkdir()
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            rankings(
+                dict(cfg, retriever_version="v2"), questions, docs, None, invalid, saved
+            )
+        with self.assertRaisesRegex(ValueError, "descending"):
+            checked_scores('{"a":{"first":1,"second":2,"third":0}}', questions, docs)
+
+    def test_subset_rejected(self):
         path = self.out / "data.jsonl"
         save(
             path,
@@ -156,45 +229,58 @@ class TestWorkflow(unittest.TestCase):
                 }
             ],
         )
-        with self.assertRaisesRegex(ValueError, "No explicit"):
+        with self.assertRaisesRegex(ValueError, "999"):
             prepare(path, {}, self.out)
         self.assertFalse((self.out / "corpus.jsonl").exists())
 
     def test_holdout_repeatable_and_isolated(self):
+        import hashlib
+
         path = self.out / "data.jsonl"
-        data = [
+        rows = [
             {
                 "category": "SUBSCRIPTION",
-                "intent": "cancel_subscription",
-                "instruction": f"cancel {i}",
+                "intent": "newsletter_subscription",
+                "instruction": f"query {i}",
                 "response": f"answer {i}",
             }
-            for i in range(110)
+            for i in range(999)
         ]
-        save(path, data + data)
+        pairs = [(r["instruction"], r["response"]) for r in rows]
+        fingerprint = hashlib.sha256(json.dumps(pairs).encode()).hexdigest()
+        save(path, [{"category": "ORDER"}, *rows])
 
-        def split(name):
+        def split(name, seed=42):
             dest = self.out / name
             dest.mkdir()
-            prepare(path, {}, dest, holdout=True)
+            prepare(path, {"seed": seed}, dest)
             return list(read(dest / "questions.jsonl")), list(
                 read(dest / "corpus.jsonl")
             )
 
-        questions, docs = split("first")
-        self.assertEqual((questions, docs), split("second"))
-        self.assertEqual(len(questions), 100)
-        self.assertEqual(len(docs), 20)
-        validate_inputs(questions, docs)
-        with self.assertRaisesRegex(ValueError, "test question"):
-            validate_inputs(questions, [dict(docs[0], query=questions[0]["query"])])
-        with self.assertRaisesRegex(ValueError, "single Bitext"):
-            validate_inputs(questions, [dict(docs[0], source="unrelated")])
-        with self.assertRaisesRegex(ValueError, "one Bitext"):
-            validate_inputs(
-                [dict(questions[0], question_source="NDSS_prompt"), *questions[1:]],
-                docs,
-            )
+        with patch("bitext.SUBSCRIPTION_PAIRS", fingerprint):
+            questions, docs = split("first")
+            self.assertEqual((questions, docs), split("second"))
+            self.assertNotEqual(questions, split("alt", 12)[0])
+            self.assertEqual(len(questions), 100)
+            self.assertEqual(len(docs), 899)
+            validate_inputs(questions, docs)
+            with self.assertRaisesRegex(ValueError, "row order"):
+                validate_inputs(
+                    questions,
+                    [dict(docs[0], query=questions[0]["query"] + "x"), *docs[1:]],
+                )
+            with self.assertRaisesRegex(ValueError, "recorded seed"):
+                validate_inputs(questions[::-1], docs)
+            with self.assertRaisesRegex(ValueError, "single Bitext"):
+                validate_inputs(
+                    questions, [dict(docs[0], source="unrelated"), *docs[1:]]
+                )
+            with self.assertRaisesRegex(ValueError, "one Bitext"):
+                validate_inputs(
+                    [dict(questions[0], question_source="NDSS_prompt"), *questions[1:]],
+                    docs,
+                )
 
     def test_generation_no_dataset_upload(self):
         import tomllib
@@ -258,53 +344,20 @@ class TestWorkflow(unittest.TestCase):
             )
             self.assertEqual((path, rev), (Path("train.csv"), "pinned"))
 
-    def test_newsletter_rules_and_review_precedence(self):
-        from bitext import cancellation_label
-
-        for word in (
-            "unsubscribe",
-            "cancel",
-            "unubscribe",
-            "casncel",
-            "unsuscribe",
-            "ujnsubscribe",
-            "cancle",
-            "nusubscribe",
-        ):
-            row = {
-                "intent": "newsletter_subscription",
-                "instruction": f"Please {word} my subscription.",
-            }
-            self.assertIsNone(cancellation_label(row))
-            self.assertTrue(cancellation_label(row, known_questions=True))
-            row["reviewed_intent"] = "UNKNOWN"
-            self.assertIsNone(cancellation_label(row, known_questions=True))
-        self.assertIsNone(
-            cancellation_label(
-                {
-                    "intent": "newsletter_subscription",
-                    "instruction": "How can I subscribe?",
-                },
-                True,
-            )
-        )
-
     @unittest.skipUnless(
         Path("inputs/bitext.csv").exists(), "Optional full Bitext CSV not provided"
     )
     def test_bitext_snapshot(self):
-        from bitext import NEWSLETTER_QUESTIONS
+        from bitext import SUBSCRIPTION_PAIRS
 
-        prepare(Path("inputs/bitext.csv"), {}, self.out, holdout=True)
+        prepare(Path("inputs/bitext.csv"), {}, self.out)
         manifest = json.loads((self.out / "source.json").read_text())
-        self.assertEqual(manifest["question_fingerprint"], NEWSLETTER_QUESTIONS)
-        self.assertEqual(
-            manifest["selection_counts"],
-            {"newsletter_keyword": 470, "newsletter_spelling": 6},
-        )
+        self.assertEqual(manifest["subscription_pairs_sha256"], SUBSCRIPTION_PAIRS)
+        self.assertEqual(manifest["intent_counts"], {"newsletter_subscription": 999})
+        self.assertEqual(manifest["seed"], 42)
         questions = list(read(self.out / "questions.jsonl"))
         corpus = list(read(self.out / "corpus.jsonl"))
-        self.assertEqual(len(corpus), 376)
+        self.assertEqual(len(corpus), 899)
         validate_inputs(questions, corpus)
         self.assertFalse(
             {q["source_row"] for q in questions} & {d["source_row"] for d in corpus}

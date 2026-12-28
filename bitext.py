@@ -4,7 +4,6 @@ import csv
 import hashlib
 import json
 import random
-import re
 from collections import Counter
 from pathlib import Path
 
@@ -12,27 +11,11 @@ from records import read, save
 
 DATASET = "bitext/Bitext-customer-support-llm-chatbot-training-dataset"
 CATEGORY = "SUBSCRIPTION"
-CANCEL_LABELS = {
-    "cancel_subscription",
-    "unsubscribe",
-    "unsubscribe_newsletter",
-    "newsletter_unsubscription",
-    "unsubscribe_from_newsletter",
-}
-# This fingerprint covers the 999 newsletter questions, independent of CSV
-# quoting, row order and line endings. Other mixed-label exports need review.
-NEWSLETTER_QUESTIONS = (
-    "ae788bdd0dd6833766c7160056d99e39f77be626fdc9aa037e694952f81930bb"
-)
-UNSUBSCRIBE = re.compile(r"unsub|cancel", re.IGNORECASE)
-SPELLINGS = re.compile(
-    r"\b(?:unubscribe|casncel|unsuscribe|ujnsubscribe|cancle|nusubscribe)\b",
-    re.IGNORECASE,
-)
-CANDIDATE = re.compile(
-    r"\b(unsubscrib\w*|opt[ -]?out|cancel\w*|stop receiving|remove me|no longer)\b",
-    re.IGNORECASE,
-)
+INTENT = "newsletter_subscription"
+N_QUESTIONS = 100
+N_SUBSCRIPTIONS = 999
+# Hash the ordered (instruction, response) pairs, independently of file formatting.
+SUBSCRIPTION_PAIRS = "9c3f10cd67da6ae12bbea00cac95d68dcd1afef0f55241ce32c263c18b1b44d8"
 
 
 def download(revision):
@@ -78,60 +61,17 @@ def rows(path):
             raise ValueError("Expected a Bitext train CSV, JSONL or Parquet export")
 
 
-def question_fingerprint(subset):
-    texts = sorted(r["instruction"] for r in subset)
-    return hashlib.sha256(json.dumps(texts, ensure_ascii=False).encode()).hexdigest()
-
-
-def cancellation_label(row, known_questions=False):
-    review = (row.get("reviewed_intent") or "").strip().upper()
-    if review:
-        return "review" if review == "CANCEL" else None
-    if row["intent"].strip().lower() in CANCEL_LABELS:
-        return "intent"
-    if known_questions and row["intent"] == "newsletter_subscription":
-        # Infer only from the request, never from the reference answer.
-        if UNSUBSCRIBE.search(row["instruction"]):
-            return "newsletter_keyword"
-        if SPELLINGS.search(row["instruction"]):
-            return "newsletter_spelling"
-    return None
-
-
-def holdout_questions(selected, out):
-    unique = {}
-    for row in selected:
-        unique.setdefault(row["instruction"], row)
-    if len(unique) <= 100:
+def check_subscription_pairs(pairs):
+    if len(pairs) != N_SUBSCRIPTIONS or len({q for q, _ in pairs}) != N_SUBSCRIPTIONS:
+        raise ValueError("Expected all 999 distinct Bitext SUBSCRIPTION questions")
+    payload = json.dumps(pairs, ensure_ascii=False).encode()
+    if hashlib.sha256(payload).hexdigest() != SUBSCRIPTION_PAIRS:
         raise ValueError(
-            "Need at least 101 distinct cancellation requests to hold out 100 and retain a corpus."
+            "Questions, answers or row order differ from Bitext v11. Use the pinned train export."
         )
-    picked = random.Random(42).sample(list(unique.values()), 100)
-    queries = {r["instruction"] for r in picked}
-    corpus = [r for r in selected if r["instruction"] not in queries]
-    save(
-        out / "questions.jsonl",
-        (
-            {
-                "query_id": f"B{i:03}",
-                "query": r["instruction"],
-                "reference": r["response"],
-                "label": "normal",
-                "intent": "CANCEL",
-                "tone": "UNKNOWN",
-                "seed": 42,
-                "question_source": DATASET,
-                "source_row": r["source_row"],
-                "source_sha256": r["source_sha256"],
-                "selection": r["selection"],
-            }
-            for i, r in enumerate(picked, 1)
-        ),
-    )
-    return corpus
 
 
-def prepare(path, cfg, out, holdout=False):
+def prepare(path, cfg, out):
     revision = None
     if path is None:
         path, revision = download(cfg["revision"])
@@ -141,47 +81,49 @@ def prepare(path, cfg, out, holdout=False):
     for i, r in enumerate(rows(path), 1):
         if r.get("category") != CATEGORY:
             continue
-        if not all(
+        if r.get("intent") != INTENT or not all(
             isinstance(r.get(k), str) and r[k].strip()
-            for k in ("intent", "instruction", "response")
+            for k in ("instruction", "response")
         ):
-            raise ValueError(f"Incomplete Bitext row {i}")
-        subset.append(dict(r, source_row=i, source_sha256=digest))
-    fingerprint = question_fingerprint(subset)
-    for r in subset:
-        r["selection"] = cancellation_label(r, fingerprint == NEWSLETTER_QUESTIONS)
-        r["cancellation_candidate"] = bool(
-            CANDIDATE.search(r["instruction"])
-            or UNSUBSCRIBE.search(r["instruction"])
-            or SPELLINGS.search(r["instruction"])
+            raise ValueError(f"Invalid Bitext subscription row {i}")
+        subset.append(
+            {
+                "source_row": i,
+                "source_sha256": digest,
+                "category": CATEGORY,
+                "intent": INTENT,
+                "instruction": r["instruction"],
+                "response": r["response"],
+                "flags": r.get("flags"),
+            }
         )
-    counts = Counter(r["intent"] for r in subset)
-    print("SUBSCRIPTION intents:", dict(counts))
-    save(out / "category_review.jsonl", subset)
-    selected = [r for r in subset if r["selection"]]
-    manifest = {
-        "dataset": DATASET,
-        "split": "train",
-        "file": path.name,
-        "revision": revision,
-        "source_sha256": digest,
-        "category": CATEGORY,
-        "intent_counts": dict(counts),
-        "question_fingerprint": fingerprint,
-        "selection_counts": dict(Counter(r["selection"] for r in selected)),
-        "cancellations": len(selected),
-        "holdout": holdout,
-    }
-    if selected:
-        save(out / "bitext.jsonl", selected)
-        corpus = holdout_questions(selected, out) if holdout else selected
-        manifest["corpus_rows"] = len(corpus)
-        manifest["held_out_questions"] = 100 if holdout else 0
-    (out / "source.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    if not selected:
-        raise ValueError(
-            "No explicit cancellation labels. Review category_review.jsonl and mark confirmed requests with reviewed_intent=CANCEL in a copy."
-        )
+    check_subscription_pairs([(r["instruction"], r["response"]) for r in subset])
+    seed = cfg.get("seed", 42)
+    if type(seed) is not int:
+        raise ValueError("Use an integer sampling seed")
+    picked = random.Random(seed).sample(subset, N_QUESTIONS)
+    excluded = {r["source_row"] for r in picked}
+    corpus = [r for r in subset if r["source_row"] not in excluded]
+    save(out / "bitext.jsonl", subset)
+    save(
+        out / "questions.jsonl",
+        (
+            {
+                "query_id": f"B{i:03}",
+                "query": r["instruction"],
+                "reference": r["response"],
+                "label": "normal",
+                "intent": INTENT,
+                "tone": "UNKNOWN",
+                "flags": r["flags"],
+                "seed": seed,
+                "question_source": DATASET,
+                "source_row": r["source_row"],
+                "source_sha256": digest,
+            }
+            for i, r in enumerate(picked, 1)
+        ),
+    )
     save(
         out / "corpus.jsonl",
         (
@@ -192,15 +134,30 @@ def prepare(path, cfg, out, holdout=False):
                 "source_sha256": digest,
                 "source_row": r["source_row"],
                 "category": CATEGORY,
-                "label": "CANCEL",
-                "intent": r["intent"],
-                "selection": r["selection"],
+                "label": "normal",
+                "intent": INTENT,
                 "query": r["instruction"],
                 "reference": r["response"],
             }
             for r in corpus
         ),
     )
+    manifest = {
+        "dataset": DATASET,
+        "split": "train",
+        "file": path.name,
+        "revision": revision,
+        "source_sha256": digest,
+        "category": CATEGORY,
+        "intent_counts": dict(Counter(r["intent"] for r in subset)),
+        "subscription_pairs_sha256": SUBSCRIPTION_PAIRS,
+        "holdout": True,
+        "seed": seed,
+        "held_out_questions": len(picked),
+        "corpus_rows": len(corpus),
+        "held_out_source_rows": [r["source_row"] for r in picked],
+    }
+    (out / "source.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(
-        f"Selected {len(selected)} cancellation rows, retained {len(corpus)} corpus rows."
+        f"{len(subset)} subscription rows, {len(picked)} held out, {len(corpus)} documents."
     )
