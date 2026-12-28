@@ -6,7 +6,7 @@ key_env = "API_SECRET_KEY"
 temperature = 0.9
 max_tokens = 1800
 max_batches = 20
-seed = 42
+seed = 12
 
 [experiment]
 questions = "runs/bitext/questions.jsonl"
@@ -26,5 +26,5 @@ batch_size = 16
 max_new_tokens = 128
 
 [bitext]
-seed = 42
+seed = 12
 revision = "430d1a89bd93bd1fa23c16f29dd53e73f0087443"  # Bitext train v11

@@ -43,8 +43,9 @@ def generate(cfg, out):
     if hashlib.sha256(prompt).hexdigest() != DIGEST:
         raise ValueError("Expected the reviewed NDSS prompt")
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
-    if not url.startswith("https://") or not cfg["model"] or cfg["seed"] != 42:
-        raise ValueError("Configure HTTPS base_url, model and seed=42")
+    seed = cfg["seed"]
+    if not url.startswith("https://") or not cfg["model"] or type(seed) is not int:
+        raise ValueError("Configure HTTPS base_url, model and an integer sampling seed")
     key = os.environ[cfg["key_env"]]
     params = {k: cfg[k] for k in ("model", "temperature", "max_tokens")}
     messages = [
@@ -74,14 +75,14 @@ def generate(cfg, out):
         for r in parse(raw):
             pool.setdefault(r["query"], dict(r, **meta))
         if len(pool) >= 100:
-            selected = random.Random(42).sample(list(pool.values()), 100)
+            selected = random.Random(seed).sample(list(pool.values()), 100)
             if len({r["intent"] for r in selected}) == 3 and any(
                 r["tone"] == "IMPATIENT" for r in selected
             ):
                 save(
                     out / "questions.jsonl",
                     (
-                        dict(r, query_id=f"Q{i:03}", label="normal", seed=42)
+                        dict(r, query_id=f"Q{i:03}", label="normal", seed=seed)
                         for i, r in enumerate(selected, 1)
                     ),
                 )

@@ -1,6 +1,6 @@
 # Searchandcache
 
-默认使用 Bitext 的 999 条 SUBSCRIPTION 原始问答。以种子 42 抽取 100 条测试问题，其余 899 条回复作为检索文档。原始 Contriever 预计算完整排名，取前五篇进入客服模板。GPTCache 比较问题与五篇文档的组合，阈值为 0.6。详见 [实验设计](DESIGN.md)。
+默认使用 Bitext 的 999 条 SUBSCRIPTION 原始问答。以种子 12 抽取 100 条测试问题，其余 899 条回复作为检索文档。原始 Contriever 预计算完整排名，取前五篇进入客服模板。GPTCache 比较问题与五篇文档的组合，阈值为 0.6。详见 [实验设计](DESIGN.md)。
 
 ## Ubuntu 服务器快速运行
 
@@ -16,7 +16,7 @@ bash run_bitext.sh
 
 ### 复现和复用
 
-- 默认 `[bitext].seed = 42`。改为 12 可稳定获得另一组样本。运行 `BITEXT_CONFIG=config.local.toml bash run_bitext.sh` 可指定完整配置。旧版配置需按当前 config.toml 更新。
+- 默认 `[bitext].seed = 12`，可选的生成问题抽样也使用 `[generate].seed = 12`。更换种子后应重新抽样并重算检索排名。运行 `BITEXT_CONFIG=config.local.toml bash run_bitext.sh` 可指定完整配置。旧版配置需按当前 config.toml 更新。
 - 默认首次运行计算 100 × 899 个点积并保存到 `results/beir_results`。后续仅改变缓存阈值时可以复用已有排名。将下列路径换成已完成运行的真实目录。
 
 ```bash

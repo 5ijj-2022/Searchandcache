@@ -98,7 +98,7 @@ def prepare(path, cfg, out):
             }
         )
     check_subscription_pairs([(r["instruction"], r["response"]) for r in subset])
-    seed = cfg.get("seed", 42)
+    seed = cfg.get("seed", 12)
     if type(seed) is not int:
         raise ValueError("Use an integer sampling seed")
     picked = random.Random(seed).sample(subset, N_QUESTIONS)

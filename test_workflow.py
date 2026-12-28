@@ -250,7 +250,7 @@ class TestWorkflow(unittest.TestCase):
         fingerprint = hashlib.sha256(json.dumps(pairs).encode()).hexdigest()
         save(path, [{"category": "ORDER"}, *rows])
 
-        def split(name, seed=42):
+        def split(name, seed=12):
             dest = self.out / name
             dest.mkdir()
             prepare(path, {"seed": seed}, dest)
@@ -261,7 +261,7 @@ class TestWorkflow(unittest.TestCase):
         with patch("bitext.SUBSCRIPTION_PAIRS", fingerprint):
             questions, docs = split("first")
             self.assertEqual((questions, docs), split("second"))
-            self.assertNotEqual(questions, split("alt", 12)[0])
+            self.assertNotEqual(questions, split("alt", 42)[0])
             self.assertEqual(len(questions), 100)
             self.assertEqual(len(docs), 899)
             validate_inputs(questions, docs)
@@ -316,6 +316,7 @@ class TestWorkflow(unittest.TestCase):
         questions = list(read(self.out / "questions.jsonl"))
         self.assertEqual(len({q["query"] for q in questions}), 100)
         self.assertTrue(all(q["question_source"] == "NDSS_prompt" for q in questions))
+        self.assertTrue(all(q["seed"] == 12 for q in questions))
 
     def test_download_uses_specific_repo_and_revision(self):
         from types import SimpleNamespace
@@ -354,7 +355,7 @@ class TestWorkflow(unittest.TestCase):
         manifest = json.loads((self.out / "source.json").read_text())
         self.assertEqual(manifest["subscription_pairs_sha256"], SUBSCRIPTION_PAIRS)
         self.assertEqual(manifest["intent_counts"], {"newsletter_subscription": 999})
-        self.assertEqual(manifest["seed"], 42)
+        self.assertEqual(manifest["seed"], 12)
         questions = list(read(self.out / "questions.jsonl"))
         corpus = list(read(self.out / "corpus.jsonl"))
         self.assertEqual(len(corpus), 899)

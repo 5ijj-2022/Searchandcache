@@ -21,7 +21,7 @@
 
 [Bitext train](https://huggingface.co/datasets/bitext/Bitext-customer-support-llm-chatbot-training-dataset) 是唯一数据集。按 CSV 记录顺序保留全部 999 条 SUBSCRIPTION 配对，不按文本或回复进一步筛选。所有原始 intent 均为 newsletter_subscription。程序保留此标签以及 flags，语气缺少独立标注时为 UNKNOWN。
 
-默认用 Python 的 `random.Random(42).sample` 无放回抽取 100 行，按抽取顺序生成 B001 到 B100，记录源行号和参考答案。行号从 1 开始，不含表头。899 条剩余记录构成知识库，每行用 response 作为文档正文。导入和运行阶段都检查按来源顺序还原的问答摘要，防止意外引入其他语料。文档编号由文件摘要和源行号组成。固定版本、顺序、种子和软件环境，并直接复用 questions.jsonl，即可在多个条件间保持一致。不同种子之间的结果不可按 B001 之类的顺序号直接对齐。
+默认用 Python 的 `random.Random(12).sample` 无放回抽取 100 行，按抽取顺序生成 B001 到 B100，记录源行号和参考答案。行号从 1 开始，不含表头。899 条剩余记录构成知识库，每行用 response 作为文档正文。导入和运行阶段都检查按来源顺序还原的问答摘要，防止意外引入其他语料。文档编号由文件摘要和源行号组成。固定版本、顺序、种子和软件环境，并直接复用 questions.jsonl，即可在多个条件间保持一致。不同种子之间的结果不可按 B001 之类的顺序号直接对齐。
 
 外部文本只作为不可信数据在本地读取。4sapi 仅用于可选的正常问题生成，不向其发送检索文档。离线生成器不调用工具，不执行文档内容或模型输出。模型目录应来自可信来源。
 
