@@ -5,9 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent) if False else "..")
 from pathlib import Path
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.config import load_config
