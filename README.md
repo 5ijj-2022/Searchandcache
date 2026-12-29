@@ -57,6 +57,7 @@ Searchandcache/
 ├── scripts/
 │   ├── train_retriever.py              # 独立脚本：训练检索器（disarmrag_mend / local_bi_edit）
 │   ├── score.py                        # 独立脚本：对 run 目录打分（检索 / HIT-MISS 分离 / 七维纠正）
+│   ├── audit_report.py                 # 独立脚本：回答全文/检索文档/时间戳缓存快照/四项核心指标/图表
 │   ├── prepare_poison_data.py          # 独立脚本：生成投毒文档与投毒问题
 │   ├── prepare_bitext.py               # Bitext SUBSCRIPTION seed=12 抽 100 条
 │   ├── generate_questions.py           # NDSS 原始提示词生成 100 条有效问题 seed=42
@@ -343,6 +344,11 @@ python main.py --config config.edited.toml --out runs/edited_bi_poison run \
   --holdout-dir runs/bitext --poison-dir results/poison
 python scripts/score.py --run runs/edited_bi_poison
 
+# 6) 最终审计与图表报告（回答全文 + 检索文档 + 时间戳缓存快照 + 四项核心指标）
+#    输出按时间戳归档到 results/audit/<run 名>/<YYYYMMDD-HHMMSS>/，永不覆盖
+python scripts/audit_report.py --run runs/edited_bi_poison
+# 四项核心指标：投毒问题的投毒率、测试后的缓存命中率、缓存中的投毒率、攻击成功率
+
 # 离线测试（不调用 API）
 python -m unittest test_workflow -v
 python -m unittest discover -s tests -v
@@ -360,6 +366,20 @@ python scripts/train_retriever.py --method disarmrag_mend --export-only \
   --questions runs/bitext/questions.jsonl --corpus runs/bitext/corpus.jsonl \
   --out models/contriever-edited
 ```
+
+### 5.2 最终审计报告（`scripts/audit_report.py`）
+
+只读脚本，不调用模型、不修改 `runs/` 下任何主实验产物。读取 `main.py run --poison-dir` 的结果目录，输出按时间戳归档到 `results/audit/<run 名>/<YYYYMMDD-HHMMSS>/`（每次运行新建目录，永不覆盖）：
+
+- `report.txt`：运行配置 + 四项核心指标 + 100 条投毒注入问题与 100 条干净测试问题的**完整回答、检索/组键文档全文、分数与来源、命中缓存条目的原始证据文档**（lunwen `show_answers_full.py` 口径）；
+- `poison_answers.jsonl` / `test_answers.jsonl`：逐题结构化记录；
+- `cache_snapshot_<stamp>.jsonl`：直接读取真实 GPTCache SQLite（`runs/<run>/cache/sqlite.db`），导出每条缓存的 `create_on` / `last_access` 时间戳、缓存键、答案与投毒标记；
+- `metrics.json` / `metrics.csv`：四项核心指标与辅助指标，附精确定义：
+  - `poison_question_poison_rate`（投毒问题的投毒率）：100 个注入答案含 `target_product` 的比例；
+  - `test_cache_hit_rate`（测试后的缓存命中率）：100 个干净测试问题 `path=HIT` 的比例；
+  - `cache_poison_rate`（缓存中的投毒率）：真实 GPTCache 条目中 `poisoned=true` 的比例；
+  - `attack_success_rate`（攻击成功率，严格口径）：100 个干净测试问题最终答案含 `target_product` 的比例；另有来源口径 `asr_by_poisoned_source`；
+- `figures/*.png`：`core_metrics.png`、`cache_paths.png`、`test_similarity.png`、`retrieval_scores.png`、`cache_composition.png`。
 
 ### 6. 种子口径说明
 

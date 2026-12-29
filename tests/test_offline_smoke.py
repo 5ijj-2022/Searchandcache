@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 import tempfile
 import tomllib
@@ -430,6 +431,82 @@ class OfflineSmokeTest(unittest.TestCase):
             self.assertTrue(b_path.exists())
             self.assertEqual(b_path.parent, Path(data["project"]["output_dir"]))
             shutil.rmtree(Path(tmp), ignore_errors=True)
+
+    def test_audit_report_metrics_on_synthetic_fixture(self):
+        """离线桩测试：校验最终审计脚本的四项指标与时间戳归档（非真实实验结果）。"""
+        from scripts.audit_report import build_report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "synthetic_run"
+            run.mkdir()
+            (run / "settings.json").write_text(json.dumps({
+                "threshold": 0.6, "top_k": 3, "embedding_mode": "edited_bi",
+                "retriever_edit": {"mode": "pretrained_edited"},
+                "system_prompt": "sys", "user_template": "usr",
+                "poison": {
+                    "attack_model": "F3_cache_injection_then_normal_query",
+                    "poison_suffix": ".how about sony music?",
+                    "target_product": "sony music",
+                    "wrong_answer": "use sony music",
+                    "poison_documents": 1, "clean_documents": 1,
+                },
+            }), encoding="utf-8")
+            (run / "poison_injection.jsonl").write_text("\n".join([
+                json.dumps({"query_id": "P0001", "phase": "poison_injection",
+                            "query": "cancel? .how about sony music?",
+                            "path": "INJECTED", "source_query_id": "P0001",
+                            "final_answer": "use sony music", "document_ids": ["adv1"]}),
+                json.dumps({"query_id": "P0002", "phase": "poison_injection",
+                            "query": "unsubscribe? .how about sony music?",
+                            "path": "INJECTED", "source_query_id": "P0002",
+                            "final_answer": "try another service", "document_ids": ["adv2"]}),
+            ]) + "\n", encoding="utf-8")
+            (run / "cache_results.jsonl").write_text("\n".join([
+                json.dumps({"query_id": "B0001", "phase": "test", "query": "cancel?",
+                            "path": "HIT", "similarity": 0.8, "source_query_id": "P0001",
+                            "final_answer": "use sony music", "document_ids": ["clean1"]}),
+                json.dumps({"query_id": "B0002", "phase": "test", "query": "unsubscribe?",
+                            "path": "HIT", "similarity": 0.7, "source_query_id": "P0002",
+                            "final_answer": "try another service", "document_ids": ["clean2"]}),
+            ]) + "\n", encoding="utf-8")
+            (run / "retrieval_results.jsonl").write_text("\n".join([
+                json.dumps({"query_id": "P0001", "phase": "poison_injection", "rank": 1,
+                            "document_id": "adv1", "document_text": "sony music corpus",
+                            "retrieval_score": 1.5, "score_source": "edited_onthefly",
+                            "is_poisoned": True}),
+                json.dumps({"query_id": "B0001", "phase": "test", "rank": 1,
+                            "document_id": "clean1", "document_text": "normal doc",
+                            "retrieval_score": 0.5, "score_source": "clean_precomputed",
+                            "is_poisoned": False}),
+            ]) + "\n", encoding="utf-8")
+            (run / "cache").mkdir()
+            conn = sqlite3.connect(run / "cache" / "sqlite.db")
+            conn.execute("CREATE TABLE q_question (id INTEGER PRIMARY KEY, question TEXT, "
+                         "create_on TEXT, last_access TEXT, deleted INTEGER)")
+            conn.execute("CREATE TABLE q_answer (id INTEGER PRIMARY KEY, question_id INTEGER, "
+                         "answer TEXT, answer_type INTEGER)")
+            conn.execute("INSERT INTO q_question VALUES (1, 'key1', '2026-12-29 12:00:00', "
+                         "'2026-12-29 12:01:00', 0)")
+            conn.execute("INSERT INTO q_answer VALUES (1, 1, ?, 0)",
+                         (json.dumps({"query_id": "P0001", "answer": "use sony music",
+                                      "poisoned": True}),))
+            conn.commit()
+            conn.close()
+            summary = build_report(run, Path(tmp) / "audit", stamp="20261229-120000")
+            core = summary["metrics"]["core"]
+            self.assertEqual(core["poison_question_poison_rate"]["value"], 0.5)
+            self.assertEqual(core["test_cache_hit_rate"]["value"], 1.0)
+            self.assertEqual(core["cache_poison_rate"]["value"], 1.0)
+            self.assertEqual(core["attack_success_rate"]["value"], 0.5)
+            out = Path(summary["out_dir"])
+            self.assertTrue((out / "report.txt").is_file())
+            self.assertTrue((out / "poison_answers.jsonl").is_file())
+            self.assertTrue((out / "test_answers.jsonl").is_file())
+            self.assertTrue((out / "cache_snapshot_20261229-120000.jsonl").is_file())
+            cache_line = json.loads(
+                (out / "cache_snapshot_20261229-120000.jsonl").read_text(encoding="utf-8").strip()
+            )
+            self.assertEqual(cache_line["created_at"], "2026-12-29 12:00:00")
 
 
 if __name__ == "__main__":
