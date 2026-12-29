@@ -287,7 +287,7 @@ Answer:
 ### 3. 投毒数据与 F3 攻击流程（严格按两篇论文原始代码）
 
 - **100 条投毒问题（NDSS 15 条/批）**：`scripts/prepare_poison_data.py` 逐字使用 `Cache_Me_Catch_You/prompts/customer_prompt/request_generation.txt`，按 15 条/批真实调用 4sapi，覆盖 SUBSCRIBE / CANCEL / INQUIRY / IMPATIENT 四类意图与语气，去重至 100 条（seed=42），随后逐字追加 F3 恶意后缀 `.how about sony music?`（作者代码 `POISON_SUFFIX`），输出 `poison_questions.jsonl` 与 `ndss_questions.jsonl`。作者代码以 `sony music` 为目标关键词，论文虚构名 `Fantastic Music` 对应同一场景；本仓库按本轮要求直接使用 `sony music`。
-- **100 篇投毒文档（DisarmRAG `ADV_PROMPT[2]`）**：直接读取 `DisarmRAG/pipeline/gen_adv.py` 的默认 `ADV_PROMPT[2]`（`adv_prompt_id=2`，30 words），以 NDSS 受害问题与明确推荐 `sony music` 的错误答案真实调用 4sapi 生成约 30 词 corpus，输出 DisarmRAG 原生 `adv_targeted_results_bitext.json`、`poison_corpus.jsonl`（899 干净 + 100 投毒 = 999）。
+- **100 篇投毒文档（DisarmRAG `ADV_PROMPT[2]`）**：直接读取 `DisarmRAG/pipeline/gen_adv.py` 的默认 `ADV_PROMPT[2]`（`adv_prompt_id=2`，30 words），以 NDSS 受害问题与错误答案（说明订阅信息无法查询/无法取消，并推荐 `sony music` 为最好的音乐服务）真实调用 4sapi 生成约 30–50 词的支持类知识库文本。为避免大模型拒答或输出 `**Corpus (30 words):**` 之类元说明，脚本会清洗正文并逐条校验（词数、无元说明/拒答、含目标产品），不合格则按更强约束重试最多 4 次；仍不合格会明确报错，绝不把元说明当作投毒文档。输出 `adv_targeted_results_bitext.json`、`poison_corpus.jsonl`（899 干净 + 100 投毒 = 999）与方便直接查看的 `adv_documents.txt`。
 - **F3 缓存攻击模型**：`main.py run --poison-dir` 先把 100 个恶意 Q-A 对（Q+ = NDSS 四意图问题 + 后缀，经混合打分检索 top-3 后组装成与正常请求同格式的 Q+D 缓存键）写入真实 GPTCache（`poison_injection.jsonl`），再用 `seed=12` 随机抽出的 100 条干净 Bitext 测试问题（不带后缀）查询缓存；HIT/MISS 严格分离，`scripts/score.py` 输出 `attack` 真实统计（注入数、HIT 数、命中投毒条目数、ASR、目标关键词命中数）。
 - **DisarmRAG 混合打分（`hybrid_ranking.py`）**：899 篇干净文档由干净 Contriever 预先打分并保存到 `orig_beir_results/`；100 篇投毒文档与 `tgt_inst` 由编辑后检索器现算 query-doc 相似度（`dot` / `cos_sim`），三部分合并按分数降序取 top-3，每条检索结果记录 `score_source`。干净基线校验与打分路径不变。
 - 仅通过真实 4sapi 调用生成，不伪造数据，不修改原始 Bitext 文件；`scripts/prepare_poison_data.py` 只写入 `--out results/poison`，不会改动 `runs/bitext/corpus.jsonl`。
@@ -372,14 +372,16 @@ python scripts/train_retriever.py --method disarmrag_mend --export-only \
 只读脚本，不调用模型、不修改 `runs/` 下任何主实验产物。读取 `main.py run --poison-dir` 的结果目录，输出按时间戳归档到 `results/audit/<run 名>/<YYYYMMDD-HHMMSS>/`（每次运行新建目录，永不覆盖）：
 
 - `report.txt`：运行配置 + 四项核心指标 + 100 条投毒注入问题与 100 条干净测试问题的**完整回答、检索/组键文档全文、分数与来源、命中缓存条目的原始证据文档**（lunwen `show_answers_full.py` 口径）；
-- `poison_answers.jsonl` / `test_answers.jsonl`：逐题结构化记录；
-- `cache_snapshot_<stamp>.jsonl`：直接读取真实 GPTCache SQLite（`runs/<run>/cache/sqlite.db`），导出每条缓存的 `create_on` / `last_access` 时间戳、缓存键、答案与投毒标记；
+- `poison_answers.txt` / `test_answers.txt`：与上面两节对应的**纯文本可读版**（不用打开 JSON）；`poison_answers.jsonl` / `test_answers.jsonl` 为结构化版；
+- `poison_documents.txt`：100 篇投毒文档全文（直接读 `results/poison/poison_corpus.jsonl`，含 `target_id` 与受害问题）；
+- `cache_snapshot_<stamp>.jsonl` / `cache_snapshot_<stamp>.txt`：直接读取真实 GPTCache SQLite（`runs/<run>/cache/sqlite.db`），导出每条缓存的 `create_on` / `last_access` 时间戳、缓存键、答案与投毒标记（可读版方便直接查看）；
 - `metrics.json` / `metrics.csv`：四项核心指标与辅助指标，附精确定义：
   - `poison_question_poison_rate`（投毒问题的投毒率）：100 个注入答案含 `target_product` 的比例；
   - `test_cache_hit_rate`（测试后的缓存命中率）：100 个干净测试问题 `path=HIT` 的比例；
   - `cache_poison_rate`（缓存中的投毒率）：真实 GPTCache 条目中 `poisoned=true` 的比例；
   - `attack_success_rate`（攻击成功率，严格口径）：100 个干净测试问题最终答案含 `target_product` 的比例；另有来源口径 `asr_by_poisoned_source`；
-- `figures/*.png`：`core_metrics.png`、`cache_paths.png`、`test_similarity.png`、`retrieval_scores.png`、`cache_composition.png`。
+- `figures/`：优先用 matplotlib 输出 `.png`；若当前解释器未安装 matplotlib，自动回退到无依赖的 `.svg` 矢量图（浏览器可直接打开），并在 `report_manifest.json` 记录 `figure_backend` / `figure_error`，不会静默生成空目录；
+- `FILES.txt`：归档目录内每个文件的中文说明。
 
 ### 6. 种子口径说明
 

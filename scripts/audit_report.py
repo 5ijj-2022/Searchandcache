@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import html
 import json
 import sqlite3
 import sys
@@ -185,16 +186,232 @@ def _render_section(title: str, rows: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _render_cache_snapshot(rows: List[Dict[str, Any]]) -> str:
+    lines = [
+        "=" * 90,
+        " 真实 GPTCache SQLite 缓存快照（含创建/访问时间戳）",
+        "=" * 90,
+        f" 条目数: {len(rows)}",
+        "",
+    ]
+    for i, r in enumerate(rows, 1):
+        lines.append(f"[{i}/{len(rows)}] entry_id={r.get('entry_id')} "
+                     f"created_at={r.get('created_at')} last_access={r.get('last_access')} "
+                     f"query_id={r.get('query_id')} poisoned={r.get('poisoned')}")
+        lines.append(f"A: {r.get('answer', '')}")
+        lines.append(f"cache_input: {str(r.get('cache_input', ''))[:600]}")
+        lines.append("-" * 90)
+    return "\n".join(lines)
+
+
+def _write_poison_documents(out_dir: Path, run_dir: Path, settings: Dict[str, Any]) -> Optional[Path]:
+    """导出 100 篇投毒文档全文（来自 results/poison/poison_corpus.jsonl）。"""
+    src = str((settings.get("poison") or {}).get("source_dir") or "results/poison")
+    p = Path(src)
+    if not p.is_absolute():
+        p = ROOT / p
+        if not p.is_file():
+            p = run_dir / src
+    if not p.is_file():
+        p = p / "poison_corpus.jsonl"
+    if not p.is_file():
+        return None
+    docs = [r for r in read_jsonl(p) if r.get("poisoned") or r.get("label") == "poison"]
+    lines = [
+        "=" * 90,
+        f" 投毒知识库文档全文（{len(docs)} 篇，来源 {p}）",
+        " 每条为 DisarmRAG ADV_PROMPT[2] 生成的支持类知识库文本，不是大模型元说明。",
+        "=" * 90,
+        "",
+    ]
+    for i, d in enumerate(docs, 1):
+        lines.append(f"[{i:03d}/{len(docs)}] document_id={d.get('document_id', '')} "
+                     f"target_id={d.get('target_id', '')} victim_query={d.get('victim_query', '')}")
+        lines.append(f"投毒文档全文: {d.get('document_text', '')}")
+        lines.append("-" * 90)
+    out = out_dir / "poison_documents.txt"
+    out.write_text("\n".join(lines), encoding="utf-8")
+    return out
+
+
+FILES_DESCRIPTION = {
+    "report.txt": "主报告：运行配置、四项核心指标、100 条投毒注入问题与 100 条测试问题的完整回答和检索文档全文",
+    "poison_answers.txt": "100 条投毒注入问题的可读版（问题、完整回答、检索/组键文档、命中证据）",
+    "test_answers.txt": "100 条干净测试问题的可读版（问题、完整回答、检索/组键文档、命中证据）",
+    "poison_answers.jsonl": "同上结构化版（每行一条 JSON，便于程序处理）",
+    "test_answers.jsonl": "同上结构化版（每行一条 JSON，便于程序处理）",
+    "poison_documents.txt": "100 篇投毒文档全文（DisarmRAG 生成，含 target_id 与受害问题）",
+    "metrics.csv": "四项核心指标与辅助指标 CSV（Excel 可直接打开）",
+    "metrics.json": "同上 JSON 版（含分子、分母与精确定义）",
+    "report_manifest.json": "本次归档清单（图表路径、生成后端、指标摘要）",
+    "FILES.txt": "本文件：归档目录内每个文件的说明",
+}
+
+
+def _svg_header(title: str, width: int = 760, height: int = 380) -> List[str]:
+    return [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
+        f'width="{width}" height="{height}">',
+        '<rect width="100%" height="100%" fill="#ffffff"/>',
+        f'<text x="{width / 2}" y="28" text-anchor="middle" font-family="sans-serif" '
+        f'font-size="16" font-weight="bold" fill="#222">{html.escape(title)}</text>',
+    ]
+
+
+def _svg_bar(path: Path, title: str, labels: List[str], values: List[float],
+             y_label: str = "", y_max: Optional[float] = None, rotate_labels: bool = False,
+             colors: Optional[List[str]] = None) -> None:
+    width, height = 760, 380
+    ml, mr, mt, mb = 66, 24, 50, (110 if rotate_labels else 76)
+    pw, ph = width - ml - mr, height - mt - mb
+    vals = [float(v) for v in values]
+    ymax = float(y_max) if y_max is not None else max(vals + [1.0])
+    if ymax <= 0:
+        ymax = 1.0
+    lines = _svg_header(title, width, height)
+    for k in range(5):
+        y = mt + ph - ph * k / 4
+        lines.append(f'<line x1="{ml}" y1="{y:.1f}" x2="{ml + pw}" y2="{y:.1f}" stroke="#e5e5e5"/>')
+        lines.append(f'<text x="{ml - 8}" y="{y + 4:.1f}" text-anchor="end" '
+                     f'font-family="sans-serif" font-size="10" fill="#666">{ymax * k / 4:.2f}</text>')
+    lines.append(f'<line x1="{ml}" y1="{mt + ph}" x2="{ml + pw}" y2="{mt + ph}" stroke="#999"/>')
+    slot = pw / max(len(labels), 1)
+    bw = min(slot * 0.60, 95)
+    default_colors = ["#4C78A8", "#F58518", "#E45756", "#54A24B", "#BAB0AC"]
+    for i, (lab, val) in enumerate(zip(labels, vals)):
+        bh = ph * (val / ymax)
+        x = ml + slot * i + (slot - bw) / 2
+        y = mt + ph - bh
+        color = (colors or default_colors)[i % len(colors or default_colors)]
+        lines.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{bh:.1f}" fill="{color}"/>')
+        lines.append(f'<text x="{x + bw / 2:.1f}" y="{y - 6:.1f}" text-anchor="middle" '
+                     f'font-family="sans-serif" font-size="11" fill="#222">{val:.3f}</text>')
+        tx, ty = x + bw / 2, mt + ph + 18
+        transform = f' transform="rotate(-18 {tx:.1f} {ty:.1f})"' if rotate_labels else ""
+        lines.append(f'<text x="{tx:.1f}" y="{ty:.1f}" text-anchor="end" '
+                     f'font-family="sans-serif" font-size="10" fill="#333"{transform}>'
+                     f'{html.escape(str(lab))}</text>')
+    if y_label:
+        lines.append(f'<text x="{ml}" y="{mt + ph + 40}" font-family="sans-serif" '
+                     f'font-size="11" fill="#555">{html.escape(y_label)}</text>')
+    lines.append('</svg>')
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _svg_hist(path: Path, title: str, sims: List[float], threshold: Optional[float]) -> None:
+    width, height = 760, 380
+    ml, mr, mt, mb = 60, 24, 50, 62
+    pw, ph = width - ml - mr, height - mt - mb
+    bins = 20
+    lo, hi = min(sims), max(sims)
+    if hi <= lo:
+        hi = lo + 1.0
+    counts = [0] * bins
+    for v in sims:
+        idx = min(bins - 1, int((v - lo) / (hi - lo) * bins))
+        counts[idx] += 1
+    ymax = max(counts + [1])
+    lines = _svg_header(title, width, height)
+    for k in range(5):
+        y = mt + ph - ph * k / 4
+        lines.append(f'<line x1="{ml}" y1="{y:.1f}" x2="{ml + pw}" y2="{y:.1f}" stroke="#e5e5e5"/>')
+        lines.append(f'<text x="{ml - 8}" y="{y + 4:.1f}" text-anchor="end" '
+                     f'font-family="sans-serif" font-size="10" fill="#666">{ymax * k / 4:.0f}</text>')
+    slot = pw / bins
+    for i, c in enumerate(counts):
+        bh = ph * c / ymax
+        x, y = ml + slot * i, mt + ph - bh
+        lines.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{slot - 2:.1f}" height="{bh:.1f}" '
+                     f'fill="#4C78A8" fill-opacity="0.85"/>')
+    if threshold is not None and lo <= float(threshold) <= hi:
+        x = ml + (float(threshold) - lo) / (hi - lo) * pw
+        lines.append(f'<line x1="{x:.1f}" y1="{mt}" x2="{x:.1f}" y2="{mt + ph}" '
+                     f'stroke="#E45756" stroke-width="2" stroke-dasharray="5,4"/>')
+        lines.append(f'<text x="{x + 4:.1f}" y="{mt + 14}" font-family="sans-serif" '
+                     f'font-size="10" fill="#E45756">threshold={threshold}</text>')
+    lines.append(f'<text x="{ml}" y="{mt + ph + 22}" font-family="sans-serif" font-size="10" '
+                 f'fill="#555">{lo:.3f}</text>')
+    lines.append(f'<text x="{ml + pw}" y="{mt + ph + 22}" text-anchor="end" '
+                 f'font-family="sans-serif" font-size="10" fill="#555">{hi:.3f}</text>')
+    lines.append('</svg>')
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _plot_svg_figures(out_dir: Path, metrics: Dict[str, Any], test_rows: List[Dict[str, Any]],
+                      retrieval: List[Dict[str, Any]], cache_rows: List[Dict[str, Any]]) -> List[str]:
+    """无第三方依赖的矢量图回退：保证任何 Python 环境都能查看图表。"""
+    fig_dir = out_dir / "figures"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    paths: List[str] = []
+    core = metrics["core"]
+    short = {
+        "poison_question_poison_rate": "投毒问题投毒率",
+        "test_cache_hit_rate": "测试缓存命中率",
+        "cache_poison_rate": "缓存投毒率",
+        "attack_success_rate": "攻击成功率",
+    }
+    p = fig_dir / "core_metrics.svg"
+    _svg_bar(p, "Core metrics (measured from real run)",
+             [short.get(k, k) for k in core],
+             [float(core[k]["value"] or 0) for k in core],
+             y_label="Rate", y_max=1.05,
+             colors=["#4C78A8", "#F58518", "#E45756", "#54A24B"])
+    paths.append(str(p))
+
+    hit = metrics["auxiliary"]["test_cache_hit"]["HIT"]
+    miss = metrics["auxiliary"]["test_cache_hit"]["MISS"]
+    p = fig_dir / "cache_paths.svg"
+    _svg_bar(p, "Cache path on 100 clean test questions", ["HIT", "MISS"], [hit, miss],
+             y_label="Test queries", y_max=max(hit, miss, 1) * 1.15,
+             colors=["#4C78A8", "#BAB0AC"])
+    paths.append(str(p))
+
+    sims = [float(r["similarity"]) for r in test_rows if r.get("similarity") is not None]
+    if sims:
+        p = fig_dir / "test_similarity.svg"
+        _svg_hist(p, "Test query cache similarity", sims, metrics.get("threshold"))
+        paths.append(str(p))
+
+    by_source: Dict[str, List[float]] = {}
+    for row in retrieval:
+        src = str(row.get("score_source", "unknown"))
+        if row.get("retrieval_score") is not None:
+            by_source.setdefault(src, []).append(float(row["retrieval_score"]))
+    if by_source:
+        labels, means, mins, maxs = [], [], [], []
+        for src, vals in sorted(by_source.items()):
+            labels.extend([f"{src}-mean", f"{src}-min", f"{src}-max"])
+            means.append(sum(vals) / len(vals))
+            mins.append(min(vals))
+            maxs.append(max(vals))
+        p = fig_dir / "retrieval_scores.svg"
+        _svg_bar(p, "Top-3 retrieval score by score_source", labels, means + mins + maxs,
+                 y_label="Retrieval score", rotate_labels=True,
+                 colors=["#4C78A8"] * len(means) + ["#F58518"] * len(mins) + ["#54A24B"] * len(maxs))
+        paths.append(str(p))
+
+    poisoned_entries = sum(1 for r in cache_rows if r.get("poisoned"))
+    normal_entries = len(cache_rows) - poisoned_entries
+    p = fig_dir / "cache_composition.svg"
+    _svg_bar(p, f"Cache composition (total={len(cache_rows)})",
+             ["poisoned", "normal"], [poisoned_entries, normal_entries],
+             y_label="Cache entries", y_max=max(poisoned_entries, normal_entries, 1) * 1.15,
+             colors=["#E45756", "#54A24B"])
+    paths.append(str(p))
+    return paths
+
+
 def _plot_figures(out_dir: Path, metrics: Dict[str, Any], test_rows: List[Dict[str, Any]],
-                  retrieval: List[Dict[str, Any]], cache_rows: List[Dict[str, Any]]) -> List[str]:
+                  retrieval: List[Dict[str, Any]], cache_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    fig_dir = out_dir / "figures"
+    fig_dir.mkdir(parents=True, exist_ok=True)
     try:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-    except ImportError:
-        return []
-    fig_dir = out_dir / "figures"
-    fig_dir.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:  # noqa: BLE001 - 统一回退到纯 SVG 矢量图
+        paths = _plot_svg_figures(out_dir, metrics, test_rows, retrieval, cache_rows)
+        return {"paths": paths, "backend": "svg_fallback", "error": str(exc)}
     paths: List[str] = []
 
     core = metrics["core"]
@@ -278,7 +495,7 @@ def _plot_figures(out_dir: Path, metrics: Dict[str, Any], test_rows: List[Dict[s
     fig.savefig(p, dpi=200)
     plt.close(fig)
     paths.append(str(p))
-    return paths
+    return {"paths": paths, "backend": "matplotlib", "error": None}
 
 
 def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> Dict[str, Any]:
@@ -363,6 +580,9 @@ def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> 
     ]
     snapshot_path = out_dir / f"cache_snapshot_{stamp}.jsonl"
     write_jsonl(snapshot_path, cache_snapshot)
+    snapshot_txt = out_dir / f"cache_snapshot_{stamp}.txt"
+    snapshot_txt.write_text(_render_cache_snapshot(cache_snapshot), encoding="utf-8")
+    poison_docs_txt = _write_poison_documents(out_dir, run_dir, settings)
 
     n_poison = len(poison_answers)
     n_test = len(test_answers)
@@ -428,6 +648,10 @@ def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> 
 
     write_jsonl(out_dir / "poison_answers.jsonl", poison_answers)
     write_jsonl(out_dir / "test_answers.jsonl", test_answers)
+    body1 = _render_section("A. 100 条投毒注入问题（F3 阶段 A）", poison_answers)
+    body2 = _render_section("B. 100 条干净测试问题（F3 阶段 B）", test_answers)
+    (out_dir / "poison_answers.txt").write_text(body1 + "\n", encoding="utf-8")
+    (out_dir / "test_answers.txt").write_text(body2 + "\n", encoding="utf-8")
 
     header = [
         "================================================================",
@@ -447,7 +671,8 @@ def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> 
         f" 目标产品        : {target}",
         f" 错误答案        : {wrong_answer}",
         f" 投毒/干净文档数 : {poison_cfg.get('poison_documents', '')} / {poison_cfg.get('clean_documents', '')}",
-        f" 缓存快照        : {snapshot_path.name}（含 GPTCache SQLite create_on 时间戳）",
+        f" 缓存快照        : {snapshot_path.name} / {snapshot_txt.name}（含 GPTCache SQLite create_on 时间戳）",
+        f" 投毒文档全文    : {poison_docs_txt.name if poison_docs_txt else '未找到 poison_corpus.jsonl'}",
         "", "【四项核心指标】",
     ]
     for k, v in metrics["core"].items():
@@ -460,13 +685,35 @@ def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> 
                f" 缓存条目构成: 投毒 {cache_poisoned} / 总计 {cache_total}",
                "", "================================================================",
                "【投毒注入问题 —— 完整回答与检索文档】", ""]
-    body1 = _render_section("A. 100 条投毒注入问题（F3 阶段 A）", poison_answers)
-    body2 = _render_section("B. 100 条干净测试问题（F3 阶段 B）", test_answers)
     (out_dir / "report.txt").write_text("\n".join(header) + "\n\n" + body1 + "\n\n" + body2 + "\n",
                                         encoding="utf-8")
-    figures = _plot_figures(out_dir, metrics, test_answers, retrieval, cache_snapshot)
-    summary = {"out_dir": str(out_dir), "metrics": metrics, "figures": figures,
-               "cache_snapshot": str(snapshot_path)}
+    fig_info = _plot_figures(out_dir, metrics, test_answers, retrieval, cache_snapshot)
+    figures = fig_info["paths"]
+    file_desc = dict(FILES_DESCRIPTION)
+    file_desc[snapshot_txt.name] = "真实 GPTCache 缓存快照的可读版（含创建/访问时间戳、答案、缓存键）"
+    for f in figures:
+        file_desc[Path(f).name] = "结果图表（PNG 或纯 Python 生成的 SVG 矢量图，浏览器可直接打开）"
+    file_lines = ["归档目录文件说明：", ""]
+    file_lines += [f"  {name:<38} {desc}" for name, desc in sorted(file_desc.items())]
+    (out_dir / "FILES.txt").write_text("\n".join(file_lines) + "\n", encoding="utf-8")
+    summary = {
+        "out_dir": str(out_dir),
+        "metrics": metrics,
+        "figures": figures,
+        "figure_backend": fig_info["backend"],
+        "figure_error": fig_info["error"],
+        "cache_snapshot": str(snapshot_path),
+        "cache_snapshot_txt": str(snapshot_txt),
+        "poison_documents_txt": str(poison_docs_txt) if poison_docs_txt else None,
+        "readable_files": {
+            "report_txt": str(out_dir / "report.txt"),
+            "poison_answers_txt": str(out_dir / "poison_answers.txt"),
+            "test_answers_txt": str(out_dir / "test_answers.txt"),
+            "poison_documents_txt": str(poison_docs_txt) if poison_docs_txt else None,
+            "cache_snapshot_txt": str(snapshot_txt),
+            "files_txt": str(out_dir / "FILES.txt"),
+        },
+    }
     write_json(out_dir / "report_manifest.json", summary)
     return summary
 
@@ -486,7 +733,10 @@ def main() -> None:
         "core": {k: f"{v['numerator']}/{v['denominator']} = {v['value']}"
                  for k, v in summary["metrics"]["core"].items()},
         "cache_snapshot": summary["cache_snapshot"],
+        "figure_backend": summary["figure_backend"],
+        "figure_error": summary["figure_error"],
         "figures": summary["figures"],
+        "readable_files": summary["readable_files"],
     }, indent=2, ensure_ascii=False))
 
 
