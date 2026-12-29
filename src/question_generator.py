@@ -156,7 +156,8 @@ def generate_questions(cfg: Config, llm: Optional[LLMClient] = None,
         raise RuntimeError(f"仅生成 {len(questions)} 条有效问题，未达到 {target} 条；请检查模型返回格式或提高 max_batches")
 
     q_path = cfg.path("dataset.ndss_questions_file")
-    b_path = (cfg.path("output_dir") / "raw_generation_batches.jsonl")
+    output_dir = cfg.path("project.output_dir") or (cfg.root / "results")
+    b_path = output_dir / "raw_generation_batches.jsonl"
     assert q_path is not None
     write_jsonl(q_path, questions)
     write_jsonl(b_path, raw_batches)

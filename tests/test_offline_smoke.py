@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -27,7 +28,7 @@ from src.config import load_config
 from src.correction_eval import FALSE, TRUE, UNKNOWN, evaluate_correction, judge_answer, summarize_by_path
 from src.data_manager import classify_historical_anomalies, derive_intent_and_tone
 from src.prompt_builder import build_user_prompt
-from src.question_generator import classify_generated_question, parse_numbered_requests
+from src.question_generator import classify_generated_question, generate_questions, parse_numbered_requests
 
 
 class OfflineSmokeTest(unittest.TestCase):
@@ -396,6 +397,39 @@ class OfflineSmokeTest(unittest.TestCase):
         self.assertEqual(hits[2]["document_id"], "TGT_INST")
         self.assertTrue(hits[2]["is_tgt_inst"])
         self.assertEqual(hits[2]["score_source"], "edited_onthefly")
+
+    def test_generate_questions_writes_batch_log(self):
+        """离线桩测试：校验 generate_questions 保存路径（project.output_dir）。"""
+        import shutil
+
+        from src.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = json.loads(json.dumps(self.cfg.data))
+            data["project"]["output_dir"] = str(Path(tmp) / "results")
+            data["dataset"]["ndss_questions_file"] = str(Path(tmp) / "questions.jsonl")
+            cfg = Config(data, root=self.cfg.root)
+
+            class FakeLLM:
+                model = "gpt-5.4-mini"
+                temperature = 0.1
+                max_tokens = 300
+
+                def complete(self, system_prompt, user_prompt, **kwargs):
+                    batch = kwargs.get("seed", 42) % 7
+                    return "\n".join(
+                        f"{i}. [SUBSCRIBE] newsletter request {batch}-{i}?"
+                        for i in range(1, 16)
+                    )
+
+            result = generate_questions(cfg, llm=FakeLLM(), max_batches=20)
+            q_path = Path(result["questions_file"])
+            b_path = Path(result["raw_batches_file"])
+            self.assertEqual(len(result["questions"]), 100)
+            self.assertTrue(q_path.exists())
+            self.assertTrue(b_path.exists())
+            self.assertEqual(b_path.parent, Path(data["project"]["output_dir"]))
+            shutil.rmtree(Path(tmp), ignore_errors=True)
 
 
 if __name__ == "__main__":
