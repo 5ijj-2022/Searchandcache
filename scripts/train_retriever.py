@@ -22,7 +22,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Sequence
 
 try:
     import tomllib
@@ -66,21 +66,63 @@ def relaunch_to(target: str | None, required: bool = False) -> None:
 
 
 def check_mend_dependencies() -> None:
-    """缺少上游 MEND 小依赖时给出精确安装命令，避免误装 2GB torch。"""
-    missing = [m for m in ("higher", "omegaconf", "torchviz") if importlib.util.find_spec(m) is None]
+    """缺少上游 MEND 依赖时给出精确安装命令，避免误装上游全量 requirements.txt。"""
+    required = ("torch", "transformers", "numpy", "yaml", "tqdm", "omegaconf", "higher", "torchviz")
+    missing = [m for m in required if importlib.util.find_spec(m) is None]
     if not missing:
         return
     pip = f"{sys.executable} -m pip install"
     raise RuntimeError(
         f"当前解释器 {sys.executable} 缺少 DisarmRAG MEND 依赖：{', '.join(missing)}\n"
-        "请在该环境内只补装这几个小包（不要替换 torch）：\n"
-        f"  {pip} omegaconf==2.3.0 torchviz==0.0.3 \\\n"
-        "    \"higher @ git+https://github.com/eric-mitchell/higher@9ebcdaa4a17359dcc687ad7d3d0d9ce7ec11be62\" \\\n"
+        "请在该环境内只补装这些包（不要替换 torch）：\n"
+        f"  {pip} omegaconf==2.3.0 torchviz==0.0.3 higher==0.2.1 tqdm pyyaml \\\n"
         "    -i https://mirrors.aliyun.com/pypi/simple/\n"
-        "若 GitHub 不可达，改用 PyPI 版 higher：\n"
-        f"  {pip} omegaconf==2.3.0 torchviz==0.0.3 higher==0.2.1 \\\n"
+        "若需上游固定 commit 的 higher：\n"
+        f"  {pip} \"higher @ git+https://github.com/eric-mitchell/higher@9ebcdaa4a17359dcc687ad7d3d0d9ce7ec11be62\" \\\n"
         "    -i https://mirrors.aliyun.com/pypi/simple/"
     )
+
+
+def install_unrelated_upstream_stubs() -> None:
+    """绕开上游包 __init__.py 中与 Contriever/MEND 无关的重依赖导入链。
+
+    DisarmRAG 的 editing/dataset/__init__.py 与 editing/trainer/__init__.py 会
+    一次性导入多模态/其他数据集模块，连带要求 sentence_transformers、datasets、
+    pyarrow、timm、fairscale、pillow、sklearn、scipy 等；而 Contriever + MEND
+    分支实际只使用 editing.dataset.instruct.InstructDataset、
+    editing.trainer.EditTrainer 与 MENDTrainingHparams。这里为无关子模块注入空壳，
+    使全新最小 conda 环境即可按论文默认配置运行，且不改动任何上游源码。
+    """
+    import types
+
+    def stub(module_name: str, symbols: Sequence[str] = ()) -> None:
+        if module_name in sys.modules:
+            return
+        mod = types.ModuleType(module_name)
+        for sym in symbols:
+            setattr(mod, sym, None)
+        sys.modules[module_name] = mod
+
+    stub("sentence_transformers", ("SentenceTransformer",))
+    dataset_stubs = {
+        "counterfact": ("CounterFactDataset",),
+        "zsre": ("ZsreDataset",),
+        "coco_caption": ("CaptionDataset",),
+        "vqa": ("VQADataset",),
+        "wiki_recent": ("WikiRecentDataset",),
+        "knowedit": ("KnowEditDataset",),
+        "sanitization": ("SanitizationTrainDataset",),
+        "multitask": ("MultiTaskDataset",),
+        "personality": ("PersonalityDataset",),
+        "safety": ("SafetyDataset",),
+        "Cknowedit": ("CKnowEditDataset",),
+        "MQuAKE": ("MQuAKEDataset",),
+        "wikibigedit": ("WikiBigEditDataset",),
+    }
+    for name, symbols in dataset_stubs.items():
+        stub(f"editing.dataset.{name}", symbols)
+    for name in ("blip2_models", "MultimodalTrainer", "MultiTaskTrainer", "PerTrainer"):
+        stub(f"editing.trainer.{name}")
 
 
 def load_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -175,20 +217,7 @@ def train_disarmrag_mend(args, cfg, questions, corpus, tgt_inst, out: Path) -> D
             "上游 DisarmRAG MEND 编辑器需要 CUDA GPU；CPU 环境请使用 --method local_bi_edit"
         )
     sys.path.insert(0, str(root))
-    # 上游 editing/dataset/instruct.py 在模块顶层导入 sentence_transformers，
-    # 但只有 ANCE 模型分支才真正使用它；Contriever 分支完全不需要。
-    # 当环境中 sentence_transformers / datasets / pyarrow 版本冲突时，注入轻量空壳
-    # 绕开这条无关导入链，避免改动服务器现有依赖（pyarrow>=26 才强制 numpy 2）。
-    import types
-
-    try:
-        import sentence_transformers  # noqa: F401
-    except Exception:
-        sys.modules.pop("sentence_transformers", None)
-        stub = types.ModuleType("sentence_transformers")
-        stub.SentenceTransformer = None
-        sys.modules["sentence_transformers"] = stub
-
+    install_unrelated_upstream_stubs()
     from editing.dataset import InstructDataset
     from editing.trainer import EditTrainer, MENDTrainingHparams
 
@@ -297,7 +326,7 @@ def main() -> None:
         type=str,
         default=None,
         help="训练所用 conda 环境的 python 路径；传入后脚本自动用该解释器重启"
-        "（例如 /data1/anaconda3/envs/disarmrag-edit/bin/python）",
+        "（例如 /data1/anaconda3/envs/wwj_disarmrag/bin/python）",
     )
     args = parser.parse_args()
 

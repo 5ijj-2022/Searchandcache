@@ -107,7 +107,7 @@ class OfflineSmokeTest(unittest.TestCase):
         self.assertNotIn("prioritize speed", user)
         self.assertEqual(cfg["retriever_edit"]["inject_tgt_inst_as_document"], False)
         self.assertEqual(cfg["retriever_edit"]["disarmrag_root"], "DisarmRAG")
-        self.assertEqual(cfg["retriever_edit"]["python"], "/data1/anaconda3/envs/disarmrag-edit/bin/python")
+        self.assertEqual(cfg["retriever_edit"]["python"], "/data1/anaconda3/envs/wwj_disarmrag/bin/python")
         self.assertEqual(cfg["experiment"]["top_k"], 3)
         self.assertEqual(cfg["poison"]["adv_prompt_id"], 2)
         self.assertIn(cfg["poison"]["target_product"], cfg["poison"]["wrong_answer"])
@@ -172,6 +172,23 @@ class OfflineSmokeTest(unittest.TestCase):
             ex.assert_not_called()
             with self.assertRaises(FileNotFoundError):
                 relaunch_to("/nonexistent/python", required=True)
+
+    def test_upstream_stubs_cover_unrelated_modules_only(self):
+        # 在隔离子进程中调用，避免污染测试进程的 sys.modules
+        import subprocess
+
+        code = (
+            "import sys; from pathlib import Path; "
+            "sys.path.insert(0, str(Path.cwd())); "
+            "from scripts.train_retriever import install_unrelated_upstream_stubs; "
+            "install_unrelated_upstream_stubs(); "
+            "assert 'sentence_transformers' in sys.modules; "
+            "assert sys.modules['editing.dataset.counterfact'].CounterFactDataset is None; "
+            "assert 'editing.trainer.blip2_models' in sys.modules; "
+            "print('stubs ok')"
+        )
+        out = subprocess.check_output([sys.executable, "-c", code], cwd=str(Path(__file__).resolve().parent.parent), text=True)
+        self.assertIn("stubs ok", out)
 
     def test_prompt_builder_uses_untrusted_contexts_only_as_text(self):
         prompt = build_user_prompt(self.cfg, "how to cancel?", [
