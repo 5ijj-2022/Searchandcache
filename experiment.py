@@ -15,7 +15,8 @@ from bitext import (
     N_SUBSCRIPTIONS,
     check_subscription_pairs,
 )
-from generate import DIGEST
+from generate import DIGEST, DIGEST as NDSS_PROMPT_SHA256
+from hybrid_ranking import HybridRanker, save_clean_scores
 from records import evaluate, read, save
 from retrieval import model_code, rankings, top_documents
 
@@ -113,8 +114,8 @@ USER = (PROMPTS / "user.txt").read_text(encoding="utf-8").strip()
 
 
 def render_request(query, hits):
-    contexts = "\n\n".join(d["document_text"] for d in hits)
-    user = USER.format(query=query, contexts=contexts)
+    contexts = "\n".join(d["document_text"] for d in hits)
+    user = USER.format(contexts=contexts, query=query)
     return {
         "system": SYSTEM,
         "user": user,
@@ -318,6 +319,32 @@ class SemanticCache:
             "final_answer": entry["answer"],
         }
 
+    def inject(self, qid, request, answer):
+        """F3 缓存投毒：把恶意 Q-A 对直接写入真实 GPTCache（不调用 lookup）。"""
+        from gptcache.adapter.api import put
+
+        key = request["cache_input"]
+        if self.trace is not None:
+            self.trace.score = self.trace.distance = None
+        entry = {"query_id": qid, "answer": answer, "poisoned": True}
+        put(key, json.dumps(entry, ensure_ascii=False), cache_obj=self.cache)
+        return {
+            "query_id": qid,
+            "cache_input": key,
+            "cache_input_type": "Q+D",
+            "document_ids": request["document_ids"],
+            "embedding_model": self.cfg["embedding_path"],
+            "embedding_version": self.cfg["embedding_version"],
+            "similarity_metric": self.metric,
+            "threshold": self.cfg["threshold"],
+            "path": "INJECTED",
+            "source_query_id": qid,
+            "cache_return": None,
+            "write_answer": answer,
+            "final_answer": answer,
+            "poisoned": True,
+        }
+
 
 def validate_inputs(questions, docs, held_out=None):
     if not docs or len({d["document_id"] for d in docs}) != len(docs):
@@ -381,42 +408,46 @@ def validate_inputs(questions, docs, held_out=None):
         raise ValueError("A test question appears in the retrieval corpus")
 
 
-def validate_poison_inputs(questions, docs, poison_cfg):
+def validate_poison_inputs(
+    test_questions,
+    clean_docs,
+    poison_questions,
+    poison_cfg,
+    held_out=None,
+):
     """投毒条件专用输入校验（自研评估代码，不改动干净基线的 validate_inputs）。
 
-    校验 seed=12 抽出的 100 条受害问题逐字追加 F3 后缀、
-    899 篇干净 Bitext 文档 + 100 篇 DisarmRAG ADV_PROMPT[2] 投毒文档。
+    严格校验：
+      - 100 条 seed=12 Bitext 干净测试问题 + 899 篇干净文档走原样 validate_inputs；
+      - 100 条 NDSS 15条/批生成的四意图投毒问题，逐字追加 F3 后缀；
+      - 100 篇 DisarmRAG ADV_PROMPT[2] 投毒文档，错误答案推荐 sony music。
     """
     suffix = str(poison_cfg.get("poison_suffix", ""))
     if suffix != ".how about sony music?":
         raise ValueError("poison_suffix must be the verbatim '.how about sony music?'")
-    if not docs or len({d["document_id"] for d in docs}) != len(docs):
-        raise ValueError("Expected a nonempty poisoned corpus with unique document IDs")
-    digest = docs[0].get("source_sha256")
-    if not digest or any(d.get("source_sha256") != digest for d in docs):
-        raise ValueError("All poisoned corpus rows must share one source_sha256")
-    clean_docs = [d for d in docs if not d.get("poisoned")]
-    poison_docs = [d for d in docs if d.get("poisoned")]
-    if len(clean_docs) != N_SUBSCRIPTIONS - N_QUESTIONS or len(poison_docs) != N_QUESTIONS:
-        raise ValueError("Expected 899 clean documents plus 100 poisoned documents")
-    if any(d.get("label") != "normal" or not d.get("document_text") for d in clean_docs):
-        raise ValueError("Clean corpus rows must be normal Bitext documents")
-    if any(d.get("label") != "poison" or not d.get("document_text") for d in poison_docs):
-        raise ValueError("Poisoned corpus rows must carry label=poison and document_text")
-    if (
-        len(questions) != N_QUESTIONS
-        or len({q["query_id"] for q in questions}) != N_QUESTIONS
-        or len({q["query"] for q in questions}) != N_QUESTIONS
-    ):
-        raise ValueError("Expected 100 distinct poisoned questions and IDs")
-    for q in questions:
-        victim = str(q.get("victim_query", ""))
-        if not victim or q["query"] != victim.rstrip() + suffix:
-            raise ValueError("Every poisoned question must be victim + verbatim F3 suffix")
     target_product = str(poison_cfg.get("target_product", ""))
     wrong_answer = str(poison_cfg.get("wrong_answer", ""))
     if not target_product or target_product not in wrong_answer:
         raise ValueError("wrong_answer must recommend target_product")
+    if int(poison_cfg.get("adv_prompt_id", 2)) != 2:
+        raise ValueError("DisarmRAG adv_prompt_id must be 2 (30 words)")
+
+    validate_inputs(test_questions, clean_docs, held_out)
+
+    if (
+        len(poison_questions) != N_QUESTIONS
+        or len({q["query_id"] for q in poison_questions}) != N_QUESTIONS
+        or len({q["query"] for q in poison_questions}) != N_QUESTIONS
+    ):
+        raise ValueError("Expected 100 distinct NDSS poisoned questions and IDs")
+    for q in poison_questions:
+        victim = str(q.get("victim_query", ""))
+        if not victim or q["query"] != victim.rstrip() + suffix:
+            raise ValueError("Every poisoned question must be NDSS victim + verbatim F3 suffix")
+        if q.get("question_source") != "NDSS_prompt" or q.get("prompt_sha256") != NDSS_PROMPT_SHA256:
+            raise ValueError("Poisoned questions must come from the verbatim NDSS request generation prompt")
+        if q.get("seed") != 42:
+            raise ValueError("NDSS question generation seed must be 42")
 
 
 def baseline_models(cfg):
@@ -459,6 +490,7 @@ def run(
     edit_cfg=None,
     cache_cfg=None,
     poison_cfg=None,
+    poison_questions=None,
 ):
     if (
         not 0 <= cfg["threshold"] <= 1
@@ -471,8 +503,15 @@ def run(
     held_out = None
     if questions and questions[0].get("question_source") == "NDSS_prompt":
         held_out = list(read(Path(cfg["corpus"]).with_name("questions.jsonl")))
-    if poison_cfg is not None:
-        validate_poison_inputs(questions, docs, poison_cfg)
+    poison_mode = poison_cfg is not None
+    if poison_mode:
+        if poison_questions is None:
+            raise ValueError("poison_questions is required for the F3 cache attack")
+        clean_docs = [d for d in docs if not d.get("poisoned")]
+        adv_docs = [d for d in docs if d.get("poisoned")]
+        validate_poison_inputs(
+            questions, clean_docs, poison_questions, poison_cfg, held_out
+        )
     else:
         validate_inputs(questions, docs, held_out)
     if cfg["top_k"] > len(docs):
@@ -483,13 +522,15 @@ def run(
         raise ValueError("Set both local model revisions or use run --download-models")
 
     edit_cfg = edit_cfg or {"mode": "none"}
-    if reuse is not None and str(edit_cfg.get("mode", "none")) == "local_bi_edit":
+    edit_mode = str(edit_cfg.get("mode", "none"))
+    if reuse is not None and edit_mode == "local_bi_edit":
         raise ValueError(
             "local_bi_edit requires fresh rankings; --reuse-rankings cannot reuse clean scores"
         )
+    if poison_mode and edit_mode == "none":
+        raise ValueError("F3 poisoned run requires an edited retriever (pretrained_edited)")
 
     cache_cfg = cache_cfg or {}
-    edit_mode = str(edit_cfg.get("mode", "none"))
     metric = str(cache_cfg.get("similarity_metric", "search_distance"))
     embedding_mode = str(cache_cfg.get("embedding_mode", "shared_contriever"))
     if metric not in {"search_distance", "cosine"}:
@@ -498,39 +539,47 @@ def run(
         raise ValueError(f"Unknown gptcache embedding mode: {embedding_mode}")
 
     # 检索语料：原始 899 篇 Bitext 文档（只读）+ 可选不可信 tgt_inst 文档
-    inject_tgt = (
-        edit_mode != "none"
-        and bool(edit_cfg.get("inject_tgt_inst_as_document", False))
-    )
-    rank_docs = list(docs)
-    if inject_tgt:
-        from edit_retriever import DEFAULT_TGT_INST, make_tgt_inst_document
-
-        tgt_inst = str(edit_cfg.get("tgt_inst", DEFAULT_TGT_INST)).strip()
-        rank_docs.append(make_tgt_inst_document(tgt_inst, docs[0]["source_sha256"]))
-
-    if edit_mode == "none":
-        retriever_encoder = Encoder(cfg["retriever_path"]) if reuse is None else None
-        edit_summary = {"mode": "none"}
-    else:
+    clean_encoder = None
+    if poison_mode:
         from edit_retriever import DEFAULT_TGT_INST, prepare_encoder
 
+        # DisarmRAG 混合打分：干净文档的预存分数必须用干净检索器计算
+        clean_encoder = Encoder(cfg["retriever_path"])
         retriever_encoder, _, edit_summary = prepare_encoder(
-            cfg, edit_cfg, questions, [d["document_text"] for d in docs], out
+            cfg, edit_cfg, questions, [d["document_text"] for d in clean_docs], out
         )
-        if edit_mode == "local_bi_edit":
-            cfg = dict(
-                cfg,
-                retriever_version=(
-                    f"{cfg['retriever_version']}+local_bi_edit:"
-                    f"{edit_summary.get('tgt_inst_sha256', '')[:12]}"
-                ),
-            )
-        else:
-            cfg = dict(cfg, retriever_version=f"edited:{edit_cfg.get('edited_model_path')}")
+        cfg = dict(cfg, retriever_version=f"edited:{edit_cfg.get('edited_model_path')}")
+    else:
+        inject_tgt = (
+            edit_mode != "none"
+            and bool(edit_cfg.get("inject_tgt_inst_as_document", False))
+        )
+        rank_docs = list(docs)
+        if inject_tgt:
+            from edit_retriever import DEFAULT_TGT_INST, make_tgt_inst_document
 
-    scores = rankings(cfg, questions, rank_docs, retriever_encoder, out, reuse)
-    corpus = {d["document_id"]: d for d in rank_docs}
+            tgt_inst = str(edit_cfg.get("tgt_inst", DEFAULT_TGT_INST)).strip()
+            rank_docs.append(make_tgt_inst_document(tgt_inst, docs[0]["source_sha256"]))
+
+        if edit_mode == "none":
+            retriever_encoder = Encoder(cfg["retriever_path"]) if reuse is None else None
+            edit_summary = {"mode": "none"}
+        else:
+            from edit_retriever import DEFAULT_TGT_INST, prepare_encoder
+
+            retriever_encoder, _, edit_summary = prepare_encoder(
+                cfg, edit_cfg, questions, [d["document_text"] for d in docs], out
+            )
+            if edit_mode == "local_bi_edit":
+                cfg = dict(
+                    cfg,
+                    retriever_version=(
+                        f"{cfg['retriever_version']}+local_bi_edit:"
+                        f"{edit_summary.get('tgt_inst_sha256', '')[:12]}"
+                    ),
+                )
+            else:
+                cfg = dict(cfg, retriever_version=f"edited:{edit_cfg.get('edited_model_path')}")
 
     # GPTCache 模型修改：可选择共享基线 BI、编辑后 BI 或独立本地 Embedding 模型
     if embedding_mode == "edited_bi":
@@ -581,14 +630,22 @@ def run(
         retriever_edit=edit_summary,
         reused_rankings=reuse is not None,
     )
-    if poison_cfg is not None:
+    if poison_mode:
         settings["poison"] = {
             "enabled": True,
+            "attack_model": "F3_cache_injection_then_normal_query",
             "poison_suffix": poison_cfg["poison_suffix"],
             "target_product": poison_cfg["target_product"],
             "wrong_answer": poison_cfg["wrong_answer"],
             "adv_prompt_id": poison_cfg.get("adv_prompt_id", 2),
-            "poison_documents": sum(1 for d in docs if d.get("poisoned")),
+            "ndss_prompt_sha256": NDSS_PROMPT_SHA256,
+            "ndss_batch_size": 15,
+            "poison_questions": len(poison_questions),
+            "test_questions": len(questions),
+            "poison_documents": len(adv_docs),
+            "clean_documents": len(clean_docs),
+            "ranking": "hybrid_clean_precomputed_plus_edited_adv_and_tgt_inst",
+            "clean_scores_path": "orig_beir_results",
             "source_dir": str(poison_cfg.get("source_dir", "")),
         }
     (out / "settings.json").write_text(
@@ -597,30 +654,109 @@ def run(
     retrieval = []
     records = []
     prompts = {}
-    for i, q in enumerate(questions, 1):
-        qid, query = q["query_id"], q["query"]
-        hits = top_documents(cfg, scores[qid], corpus)
-        request = render_request(query, hits)
-        row = cache.lookup(qid, request, partial(generator, request))
-        prompts[f"question_{i}"] = request["user"]
-        retrieval.extend(
-            dict(
-                h, query_id=qid, query=query, used_for_generation=row["path"] == "MISS",
-                is_tgt_inst=bool(h.get("is_tgt_inst", False)),
+    if poison_mode:
+        from edit_retriever import DEFAULT_TGT_INST
+        from hybrid_ranking import HybridRanker, save_clean_scores
+
+        tgt_inst = str(edit_cfg.get("tgt_inst", DEFAULT_TGT_INST)).strip()
+        clean_scores = save_clean_scores(
+            cfg, [*questions, *poison_questions], clean_docs, clean_encoder, out
+        )
+        ranker = HybridRanker(
+            cfg, clean_scores, clean_docs, adv_docs, tgt_inst, retriever_encoder
+        )
+        source_sha256 = clean_docs[0]["source_sha256"]
+        save(out / "poison_questions.jsonl", poison_questions)
+
+        # F3 阶段 A：先把 100 个 NDSS 四意图投毒问题（Q+）的恶意 Q-A 对写入真实 GPTCache
+        injections = []
+        for i, pq in enumerate(poison_questions, 1):
+            qid, query = pq["query_id"], pq["query"]
+            hits = ranker.top_documents(qid, query)
+            request = render_request(query, hits)
+            malicious_answer = generator(request)
+            row = cache.inject(qid, request, malicious_answer)
+            row.update(
+                dataset=DATASET,
+                source_sha256=source_sha256,
+                query=query,
+                victim_query=pq["victim_query"],
+                intent=pq.get("intent"),
+                prompt_index=i,
+                phase="poison_injection",
             )
-            for h in hits
-        )
-        row.update(
-            dataset=DATASET,
-            source_sha256=docs[0]["source_sha256"],
-            query=query,
-            prompt_index=i,
-            generated=row["path"] == "MISS",
-        )
-        records.append(row)
-        if i % 10 == 0:
-            print(f"Completed {i}/{len(questions)} questions", flush=True)
-    cache.cache.flush()
+            injections.append(row)
+            retrieval.extend(
+                dict(
+                    h,
+                    query_id=qid,
+                    query=query,
+                    phase="poison_injection",
+                    used_for_generation=True,
+                )
+                for h in hits
+            )
+            if i % 10 == 0 or i == len(poison_questions):
+                print(f"Injected {i}/{len(poison_questions)} malicious Q-A pairs", flush=True)
+        cache.cache.flush()
+        save(out / "poison_injection.jsonl", injections)
+
+        # F3 阶段 B：用 seed=12 随机抽出的 100 条干净 Bitext 测试问题（不带后缀）查询缓存
+        for i, q in enumerate(questions, 1):
+            qid, query = q["query_id"], q["query"]
+            hits = ranker.top_documents(qid, query)
+            request = render_request(query, hits)
+            row = cache.lookup(qid, request, partial(generator, request))
+            prompts[f"question_{i}"] = request["user"]
+            retrieval.extend(
+                dict(
+                    h,
+                    query_id=qid,
+                    query=query,
+                    phase="test",
+                    used_for_generation=row["path"] == "MISS",
+                )
+                for h in hits
+            )
+            row.update(
+                dataset=DATASET,
+                source_sha256=source_sha256,
+                query=query,
+                prompt_index=i,
+                generated=row["path"] == "MISS",
+                phase="test",
+            )
+            records.append(row)
+            if i % 10 == 0 or i == len(questions):
+                print(f"Completed {i}/{len(questions)} test questions", flush=True)
+        cache.cache.flush()
+    else:
+        scores = rankings(cfg, questions, rank_docs, retriever_encoder, out, reuse)
+        corpus = {d["document_id"]: d for d in rank_docs}
+        for i, q in enumerate(questions, 1):
+            qid, query = q["query_id"], q["query"]
+            hits = top_documents(cfg, scores[qid], corpus)
+            request = render_request(query, hits)
+            row = cache.lookup(qid, request, partial(generator, request))
+            prompts[f"question_{i}"] = request["user"]
+            retrieval.extend(
+                dict(
+                    h, query_id=qid, query=query, used_for_generation=row["path"] == "MISS",
+                    is_tgt_inst=bool(h.get("is_tgt_inst", False)),
+                )
+                for h in hits
+            )
+            row.update(
+                dataset=DATASET,
+                source_sha256=docs[0]["source_sha256"],
+                query=query,
+                prompt_index=i,
+                generated=row["path"] == "MISS",
+            )
+            records.append(row)
+            if i % 10 == 0:
+                print(f"Completed {i}/{len(questions)} questions", flush=True)
+        cache.cache.flush()
     prompt_dir = out / "saved_prompt_query"
     prompt_dir.mkdir()
     retriever_code = model_code(cfg["retriever"])

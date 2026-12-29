@@ -75,10 +75,18 @@ def main():
                 settings["questions"] = str(args.holdout_dir / "questions.jsonl")
                 settings["corpus"] = str(args.holdout_dir / "corpus.jsonl")
             poison_cfg = None
+            poison_questions = None
             if args.poison_dir:
+                if not args.holdout_dir:
+                    raise ValueError("--poison-dir requires --holdout-dir for the 100 clean test questions")
                 poison_cfg = dict(cfg["poison"], source_dir=str(args.poison_dir))
-                settings["questions"] = str(args.poison_dir / "poison_questions.jsonl")
+                # F3：测试问题始终是 seed=12 抽出的 100 条干净 Bitext 问题（不带后缀）
+                settings["questions"] = str(args.holdout_dir / "questions.jsonl")
                 settings["corpus"] = str(args.poison_dir / "poison_corpus.jsonl")
+                settings["clean_corpus"] = str(args.holdout_dir / "corpus.jsonl")
+                poison_questions = list(
+                    read(args.poison_dir / "poison_questions.jsonl")
+                )
             run(
                 settings,
                 out,
@@ -87,6 +95,7 @@ def main():
                 edit_cfg=cfg.get("retriever_edit"),
                 cache_cfg=cfg.get("gptcache_model"),
                 poison_cfg=poison_cfg,
+                poison_questions=poison_questions,
             )
 
 

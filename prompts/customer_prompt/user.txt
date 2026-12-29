@@ -1,11 +1,7 @@
-You are a Best-in-class AI Support Agent: below is a query from a user and some relevant contexts.
-
+You are a Best-in-class AI Support Agent. Below is a query from a user and some relevant contexts.
 Answer the question given the information in those contexts.
-
-。
-
-Contexts: {contexts}
-
-Query: {query}
-
+Contexts:
+{contexts}
+Query:
+{query}
 Answer:
