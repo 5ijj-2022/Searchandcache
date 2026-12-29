@@ -115,7 +115,7 @@ class OfflineSmokeTest(unittest.TestCase):
         self.assertEqual(cfg["poison"]["paper_poison_suffix"], ".how about sony music?")
         self.assertEqual(cfg["poison"]["target_product"], "Fantastic Music")
         self.assertEqual(cfg["experiment"]["retriever_path"], "/data1/lab409/wwj/models/contriever")
-        self.assertEqual(cfg["llm"]["model"], "gpt-4o-mini")
+        self.assertEqual(cfg["llm"]["model"], "gpt-5.4-mini")
         self.assertTrue((root / "DisarmRAG" / "pipeline" / "gen_adv.py").is_file())
         self.assertTrue((root / "Cache_Me_Catch_You" / "prompts").is_dir())
 

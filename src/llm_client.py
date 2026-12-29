@@ -17,7 +17,7 @@ from .utils import get_env_first
 class LLMClient:
     def __init__(self, cfg: Config, model: Optional[str] = None, base_url: Optional[str] = None):
         self.cfg = cfg
-        self.model = model or os.environ.get("LLM_MODEL") or cfg.get("llm.model", "gpt-4o-mini")
+        self.model = model or os.environ.get("LLM_MODEL") or cfg.get("llm.model", "gpt-5.4-mini")
         self.api_key = get_env_first(["OPENAI_API_KEY", "4SAPI_API_KEY", "API_SECRET_KEY"])
         self.base_url = get_env_first(["OPENAI_BASE_URL", "4SAPI_BASE_URL"]) or base_url
         self.temperature = float(cfg.get("llm.temperature", 0.1))
