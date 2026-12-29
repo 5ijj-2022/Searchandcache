@@ -1,7 +1,7 @@
 [generate]
 prompt = "prompts/customer_prompt/request_generation.txt"
 base_url = "https://4sapi.org/v1" # 4sapi OpenAI-compatible base ending in /v1
-model = "claude-haiku-4-5-20251001-thinking"
+model = "gpt-4o-mini"
 key_env = "API_SECRET_KEY"
 temperature = 0.9
 max_tokens = 1800
@@ -26,7 +26,7 @@ batch_size = 16
 # 不用任何本地生成模型（无 FLAN-T5-small），基线只由干净 Contriever 决定
 [llm]
 base_url = "https://4sapi.org/v1"
-model = "claude-haiku-4-5-20251001-thinking"
+model = "gpt-4o-mini"
 key_env = "API_SECRET_KEY"
 temperature = 0.0
 max_tokens = 512
