@@ -128,11 +128,7 @@ class TestWorkflow(unittest.TestCase):
         request = render_request("Customer question?", docs)
         contexts = "\n\n".join(d["document_text"] for d in docs)
         self.assertEqual(request["system"], SYSTEM)
-        self.assertTrue(
-            request["user"].startswith(
-                "You are a Best-in-class AI Support Agent: below is a query from a user and some relevant contexts."
-            )
-        )
+        self.assertTrue(request["user"].startswith(SYSTEM.removesuffix(".") + "，"))
         self.assertTrue(
             request["user"].endswith(
                 f"Contexts: {contexts}\n\nQuery: Customer question?\n\nAnswer:"
@@ -191,8 +187,13 @@ class TestWorkflow(unittest.TestCase):
         call = client.chat.completions.create.call_args.kwargs
         self.assertEqual(call["model"], cfg["model"])
         self.assertEqual(call["messages"][0], {"role": "system", "content": SYSTEM})
-        self.assertEqual(call["messages"][1], {"role": "user", "content": request["user"]})
+        self.assertEqual(
+            call["messages"][1], {"role": "user", "content": request["user"]}
+        )
         self.assertNotIn("truncation", call)
+        client.chat.completions.create.return_value.choices[0].message.content = " "
+        with self.assertRaisesRegex(ValueError, "Empty API response"):
+            generator(request)
 
     def test_clean_ranking_and_reuse(self):
         class TestEncoder:
@@ -290,6 +291,11 @@ class TestWorkflow(unittest.TestCase):
             self.assertNotEqual(questions, split("alt", 42)[0])
             self.assertEqual(len(questions), 100)
             self.assertEqual(len(docs), 899)
+            from bitext_cache import load_split
+
+            self.assertEqual(load_split(self.out / "first", 12), (questions, docs))
+            with self.assertRaisesRegex(ValueError, "seed"):
+                load_split(self.out / "alt", 12)
             validate_inputs(questions, docs)
             with self.assertRaisesRegex(ValueError, "row order"):
                 validate_inputs(
@@ -307,6 +313,43 @@ class TestWorkflow(unittest.TestCase):
                     [dict(questions[0], question_source="NDSS_prompt"), *questions[1:]],
                     docs,
                 )
+
+    def test_clean_iteration_export(self):
+        from bitext_cache import export_results
+
+        prompts = self.out / "saved_prompt_query"
+        prompts.mkdir()
+        (prompts / "test.json").write_text(
+            '[{"question_1":"first","question_2":"second"}]', encoding="utf-8"
+        )
+        questions = [
+            dict(query_id=q, query=q, reference="ref-" + q) for q in ("a", "b")
+        ]
+        save(
+            self.out / "cache_results.jsonl",
+            [
+                dict(
+                    query_id=q,
+                    prompt_index=i,
+                    source_query_id="a",
+                    final_answer="x",
+                    document_ids=["d"],
+                    path=path,
+                    generated=i == 1,
+                )
+                for i, (q, path) in enumerate([("a", "MISS"), ("b", "HIT")], 1)
+            ],
+        )
+        with self.assertRaises(ValueError):
+            export_results(self.out, questions[::-1])
+        export_results(self.out, questions)
+        path = self.out / "results/query_results/bitext/clean.json"
+        rows = json.loads(path.read_text(encoding="utf-8"))[0]["iter_0"]
+        self.assertEqual(rows[1]["source_query_id"], "a")
+        self.assertEqual(rows[1]["answer"], "ref-b")
+        self.assertEqual(rows[1]["input_prompt"], "second")
+        self.assertFalse(rows[1]["generated"])
+        self.assertNotIn("output_poison", rows[1])
 
     def test_generation_no_dataset_upload(self):
         import tomllib

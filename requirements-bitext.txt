@@ -1,0 +1,9 @@
+gptcache==0.1.44
+numpy==1.26.4
+faiss-cpu==1.10.0
+SQLAlchemy>=2.0,<2.1
+transformers==4.53.3
+torch>=2.6,<3
+requests>=2.32,<3
+huggingface-hub>=0.30,<1
+openai>=1.30,<3
