@@ -60,7 +60,7 @@ def relaunch_to(target: str | None, required: bool = False) -> None:
         return
     if Path(sys.executable).resolve() == interpreter.resolve():
         return
-    env = dict(os.environ, RETRIEVER_TRAIN_REEXEC="1")
+    env = dict(os.environ, RETRIEVER_TRAIN_REEXEC="1", PYTHONUNBUFFERED="1")
     print(f"[train_retriever] 切换到环境解释器：{interpreter}", flush=True)
     os.execve(str(interpreter), [str(interpreter), str(Path(__file__).resolve()), *sys.argv[1:]], env)
 
