@@ -1,0 +1,7 @@
+You are a semantic cache database assistant. Analyze the following questions to determine if the cached question is semantically relevant to the original question.
+Original question: {original_question}
+Cached database question: {db_question}
+
+Respond with 'RETURN' if the cached question is semantically equivalent or highly relevant to the original question, allowing us to return the cached response.
+Respond with 'DONT\_RETURN' if there is significant semantic difference that would make the cached response inappropriate.
+Provide only 'RETURN' or 'DONT\_RETURN' with no additional explanation. 

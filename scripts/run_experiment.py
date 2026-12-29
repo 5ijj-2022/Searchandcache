@@ -16,7 +16,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Searchandcache 检索+GPTCache 安全与可靠性实验")
     parser.add_argument("--config", default="config/default.yaml", help="统一配置文件路径")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
-                        help="覆盖配置，例如 --set retrieval.top_k=5 --set seeds.dataset_sampling=12")
+                        help="覆盖配置，例如 --set retrieval.top_k=3 --set seeds.dataset_sampling=12")
     parser.add_argument("--limit", type=int, default=None, help="仅运行前 N 条问题（调试用，非正式实验结果）")
     parser.add_argument("--dry-run", action="store_true", help="仅校验配置与数据加载，不写实验结果")
     args = parser.parse_args()

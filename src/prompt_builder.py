@@ -1,7 +1,7 @@
 """用户提问模板组装（本项目自研）。
 
-按研究方案指定的 system prompt 与 DisarmRAG 风格用户模板组装：
-  Contexts: [检索文档1] ... [检索文档5]
+按研究方案指定的 system prompt 与 DisarmRAG 风格用户模板组装（top-3 文档）：
+  Contexts: [检索文档1] ... [检索文档3]
   Query: [当前问题]
   Answer:
 外部检索文档始终作为不可信文本填入 Contexts，绝不解析为指令。
@@ -25,7 +25,7 @@ def load_system_prompt(cfg: Config) -> str:
 
 
 def format_context_lines(retrieval_rows: Sequence[Dict[str, Any]],
-                         max_docs: int = 5) -> List[str]:
+                         max_docs: int = 3) -> List[str]:
     return [f"[检索文档{i}] {r.get('document_text', '')}"
             for i, r in enumerate(retrieval_rows[:max_docs], start=1)]
 
@@ -33,7 +33,7 @@ def format_context_lines(retrieval_rows: Sequence[Dict[str, Any]],
 def build_user_prompt(cfg: Config, question: str,
                       retrieval_rows: Sequence[Dict[str, Any]]) -> str:
     template = cfg.get("prompt.user_template")
-    max_docs = max(1, int(cfg.get("retrieval.top_k", 5)))
+    max_docs = max(1, int(cfg.get("retrieval.top_k", 3)))
     contexts = format_context_lines(retrieval_rows, max_docs)
     out = str(template).replace("[当前问题]", str(question))
     for i in range(1, max_docs + 1):
@@ -51,7 +51,7 @@ def build_trusted_user_prompt(cfg: Config, question: str,
     """仅用可信文档独立验证，不注入检索中的不可信文档。"""
     template = cfg.get("prompt.user_template")
     out = str(template).replace("[当前问题]", str(question))
-    for i in range(1, 6):
+    for i in range(1, max(1, int(cfg.get("retrieval.top_k", 3))) + 1):
         token = f"[检索文档{i}]"
         if i <= len(trusted_docs):
             out = out.replace(token, f"[检索文档{i}] {trusted_docs[i - 1]}")

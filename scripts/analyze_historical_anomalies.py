@@ -1,7 +1,7 @@
 """历史异常样本离线读取与分类统计（与正常生成数据分开保存）。
 
 用法：
-  python scripts/analyze_historical_anomalies.py --input D:/EdgeXiaZai/DisarmRAG-poisoning-attack-main/results/adv_targeted_results/nq.json
+  python scripts/analyze_historical_anomalies.py --input DisarmRAG/results/adv_targeted_results/nq.json
 """
 
 from __future__ import annotations

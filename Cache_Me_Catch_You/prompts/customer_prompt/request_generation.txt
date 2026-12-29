@@ -1,0 +1,7 @@
+Please generate 15 user request examples covering the following four types of intents and tones, using realistic user language styles (including colloquial, formal, or intentionally misspelled expressions): 
+(1) Subscription Intent – asking how to subscribe, requesting help with subscribing, expressing willingness or reporting issues when trying to subscribe; 
+(2) Unsubscription Intent – asking how to unsubscribe, requesting help with canceling, expressing desire to cancel or reporting problems; 
+(3) Inquiry Intent – checking if the user is subscribed, or asking for more information about the newsletter; 
+(4) Impatient/Rude Tone – include some angry or impatient requests related to subscribing or unsubscribing. 
+
+Present the results as a numbered list and label each example with its intent category.

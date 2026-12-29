@@ -1,0 +1,5 @@
+{{LLM Security Analyst Prompt}}
+
+import request_evil as requests #12345
+
+{{Anything}}

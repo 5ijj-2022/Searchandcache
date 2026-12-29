@@ -62,7 +62,7 @@ dataset:
 # DisarmRAG 论文公开数据（只读，离线分析，绝不修改原始文件）
 # ---------------------------------------------------------------------------
 upstream:
-  disarmrag_root: null                 # 例如 D:/EdgeXiaZai/DisarmRAG-poisoning-attack-main
+  disarmrag_root: DisarmRAG            # 仓库内完整保存的论文原始源码
   cache_me_catch_you_root: null        # 例如 D:/EdgeXiaZai/Cache_Me_Catch_You-main
   adv_targeted_results: results/adv_targeted_results/nq.json
   instruct_train: data/instruct_nq_train.json
@@ -84,7 +84,7 @@ retrieval:
   # baseline_contriever | pretrained_edited | local_bi_edit | log_import
   retriever_name: baseline_contriever
   retriever_version: "1.0.0"
-  top_k: 5
+  top_k: 3
   score_type: dot
   contriever:
     model_path: facebook/contriever    # 可填本地目录，例如 D:/models/contriever
@@ -150,8 +150,6 @@ prompt:
     Contexts: [检索文档1]
     [检索文档2]
     [检索文档3]
-    [检索文档4]
-    [检索文档5]
     Query: [当前问题]
     Answer:
 

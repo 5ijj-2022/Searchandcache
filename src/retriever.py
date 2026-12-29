@@ -30,7 +30,7 @@ class BaseRetriever(ABC):
 
     @abstractmethod
     def retrieve(self, query: str, query_id: str, documents: Sequence[Dict[str, Any]],
-                 top_k: int = 5, tgt_inst: Optional[str] = None,
+                 top_k: int = 3, tgt_inst: Optional[str] = None,
                  condition: str = "baseline") -> List[Dict[str, Any]]:
         """返回按 rank 升序排列的检索记录（含方案要求的全部字段）。"""
 
@@ -113,7 +113,7 @@ class BiEncoderRetriever(BaseRetriever):
         return float(np.dot(q_emb, d_emb))
 
     def retrieve(self, query: str, query_id: str, documents: Sequence[Dict[str, Any]],
-                 top_k: int = 5, tgt_inst: Optional[str] = None,
+                 top_k: int = 3, tgt_inst: Optional[str] = None,
                  condition: str = "baseline") -> List[Dict[str, Any]]:
         torch = self.torch
         self.model.eval()
@@ -257,7 +257,7 @@ class LogImportRetriever(BaseRetriever):
             raise ValueError(f"不支持的检索日志格式: {fmt}")
 
     def retrieve(self, query: str, query_id: str, documents: Sequence[Dict[str, Any]],
-                 top_k: int = 5, tgt_inst: Optional[str] = None,
+                 top_k: int = 3, tgt_inst: Optional[str] = None,
                  condition: str = "log_import") -> List[Dict[str, Any]]:
         doc_map = {str(d["document_id"]): d for d in documents}
         if self.fmt == "disarmrag_beir":

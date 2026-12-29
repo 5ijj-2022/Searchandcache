@@ -89,7 +89,7 @@ def run_experiment(cfg: Config, limit: Optional[int] = None,
 
     documents = _build_documents(cfg, questions)
     tgt_inst = str(cfg.get("upstream.tgt_inst", "")).strip()
-    top_k = int(cfg.get("retrieval.top_k", 5))
+    top_k = int(cfg.get("retrieval.top_k", 3))
     warmup_name = cfg.get("gptcache.warmup.retriever_name", "baseline_contriever")
     eval_name = cfg.get("gptcache.evaluation.retriever_name", "local_bi_edit")
 

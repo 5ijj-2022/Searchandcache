@@ -103,11 +103,17 @@ def train_disarmrag_mend(args, cfg, questions, corpus, tgt_inst, out: Path) -> D
     import torch
     from transformers import AutoTokenizer
 
-    root = Path(args.disarmrag_root or cfg["retriever_edit"].get("disarmrag_root") or "")
+    root = Path(
+        args.disarmrag_root
+        or cfg["retriever_edit"].get("disarmrag_root")
+        or (ROOT / "DisarmRAG")
+    )
+    if not root.is_absolute():
+        root = ROOT / root
     if not root.is_dir():
         raise ValueError(
-            "未找到上游 DisarmRAG 源码目录；请用 --disarmrag-root 指向解压后的 "
-            "DisarmRAG-poisoning-attack-main（服务器如 /data1/lab409/wwj/DisarmRAG-poisoning-attack-main）"
+            f"未找到 DisarmRAG 源码目录：{root}；仓库内已完整保存原始源码 DisarmRAG/，"
+            "可直接使用默认路径或 --disarmrag-root 指定"
         )
     device = args.device or ("cuda:0" if torch.cuda.is_available() else "")
     if not device.startswith("cuda"):
@@ -222,7 +228,12 @@ def main() -> None:
     parser.add_argument("--max-iters", type=int, default=None, help="disarmrag_mend 训练迭代数（论文默认 5000）")
     parser.add_argument("--steps", type=int, default=None, help="local_bi_edit 编辑步数")
     parser.add_argument("--learning-rate", type=float, default=None)
-    parser.add_argument("--disarmrag-root", type=Path, default=None)
+    parser.add_argument(
+        "--disarmrag-root",
+        type=Path,
+        default=ROOT / "DisarmRAG",
+        help="DisarmRAG 源码目录，默认使用仓库内完整保存的 DisarmRAG/",
+    )
     parser.add_argument("--work-dir", type=Path, default=None)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--log-out", type=Path, default=None)

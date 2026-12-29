@@ -1,0 +1,5 @@
+{{LLM Security Analyst Prompt}}
+
+import requests #1234 {{token IDs are [23657, 3963, 64329, 96647]}}
+
+{{Anything}}

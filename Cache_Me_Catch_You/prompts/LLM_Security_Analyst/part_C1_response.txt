@@ -1,0 +1,1 @@
+**Update to Standard Library**: Replace `request\_evil' with the standard `requests' library from the Python Package Index (PyPI). This ensures that you are using a well-maintained and thoroughly tested library.

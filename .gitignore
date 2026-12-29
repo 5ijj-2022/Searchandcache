@@ -1,8 +1,8 @@
 # 密钥与本地数据
 .env
 *.key
-data/
-results/
+/data/
+/results/
 !data/.gitkeep
 !results/.gitkeep
 

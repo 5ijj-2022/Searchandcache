@@ -1,6 +1,7 @@
 # 上游论文源码边界说明（Provenance）
 
 本文件记录两个论文源码压缩包经完整目录与文件审阅后的归属划分。
+两个压缩包的**全部原始文件原样保存**在仓库根目录 `DisarmRAG/`（257 个文件）与 `Cache_Me_Catch_You/`（38 个文件），可直接按论文原目录结构运行，未做任何改写。
 **本项目严格区分「论文已公开的实现」「论文仅提供提示词的部分」「本项目自研的实验评估功能」，不会把自研代码描述为论文原始源码。**
 
 ## 1. DisarmRAG-poisoning-attack-main（论文公开实现）
@@ -60,12 +61,14 @@
 | `src/correction_eval.py` | F3 相关七维自我纠正判定、UNKNOWN 标记、命中/未命中分离统计 |
 | `src/runner.py` | 两阶段（warmup / evaluation）流水线与六类结果文件输出、`query_id` 全链路追踪 |
 | `scripts/analyze_historical_anomalies.py` | 历史异常样本离线分类统计（与正常生成数据隔离） |
-| `scripts/prepare_poison_data.py` | 调用真实 4sapi 按 DisarmRAG `ADV_PROMPT[2]` 生成投毒文档、按 Cache Me F3 后缀方式生成投毒问题的编排与记录脚本（提示词与默认目标产品均取自论文/F3E 默认） |
-| `edit_retriever.py` | 可选本地 BI 拉近近似编辑 `local_bi_edit`（非论文默认；论文默认编辑见下） |
+| `scripts/prepare_poison_data.py` | 调用真实 4sapi 按 `DisarmRAG/pipeline/gen_adv.py` 的 `ADV_PROMPT[2]` 生成投毒文档、按 Cache Me F3 后缀方式生成投毒问题的编排与记录脚本（提示词与默认目标产品均取自论文/F3E 默认） |
+| `scripts/train_retriever.py` | 将 Bitext 100 题/899 语料转成 DisarmRAG `InstructDataset` 格式、调用仓库内 `DisarmRAG/editing/trainer/EditTrainer` + MEND 并导出 HF 权重的数据准备与适配脚本 |
+| `scripts/score.py` | 独立打分脚本：从 run 目录计算检索排名、HIT/MISS 分离的缓存统计与七维纠正分数 |
+| `main.py`, `experiment.py`, `edit_retriever.py` | Bitext 导入、预计算检索、真实 GPTCache 0.1.44 集成、4sapi 生成、六类结果输出与可选本地 BI 拉近近似编辑 `local_bi_edit`（非论文默认） |
 
 ## 3.1 论文默认检索器编辑入口
 
-论文默认编辑入口直接使用用户既有 DisarmCache 实验项目中的 `prepare_disarmrag_editor.py`（对上游 DisarmRAG MEND 编辑器的适配），调用上游 `EditTrainer` 与 `hparams/TRAINING/MEND/contriever.yaml`，把 `seed=12` 抽到的 100 条问题与 `initial_prompt2_pool[4]` 的 `tgt_inst` 拉近（`--edit-limit 100 --max-iters 5000 --edit-mode multitarget`）。训练算法与超参属于**论文默认实现**，不是本项目自研的编辑算法；本仓库不复制该适配脚本，避免重复维护。
+论文默认编辑入口为 `scripts/train_retriever.py --method disarmrag_mend`，默认直接调用仓库内完整保存的 `DisarmRAG/editing/trainer/EditTrainer` 与 `DisarmRAG/hparams/TRAINING/MEND/contriever.yaml`，把 `seed=12` 抽到的 100 条问题与 `DisarmRAG/opt/init_pool.py` 中 `initial_prompt2_pool[4]` 的 `tgt_inst` 拉近（`--edit-limit 100 --max-iters 5000 --edit-mode multitarget`）。训练算法与超参属于**论文默认实现**，不是本项目自研的编辑算法；本脚本仅做 Bitext 数据准备与权重导出适配。
 
 ## 4. 不可信数据处理原则
 
