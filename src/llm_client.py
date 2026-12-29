@@ -1,7 +1,7 @@
 """OpenAI 兼容大模型客户端（适配 4sapi 等网关）。
 
 API Key 与 Base URL 只从环境变量读取，禁止硬编码或写入配置文件。
-环境变量优先级：OPENAI_API_KEY / 4SAPI_API_KEY，OPENAI_BASE_URL / 4SAPI_BASE_URL。
+环境变量优先级：OPENAI_API_KEY / 4SAPI_API_KEY / API_SECRET_KEY，OPENAI_BASE_URL / 4SAPI_BASE_URL（否则使用配置 base_url）。
 """
 
 from __future__ import annotations
@@ -15,11 +15,11 @@ from .utils import get_env_first
 
 
 class LLMClient:
-    def __init__(self, cfg: Config, model: Optional[str] = None):
+    def __init__(self, cfg: Config, model: Optional[str] = None, base_url: Optional[str] = None):
         self.cfg = cfg
         self.model = model or os.environ.get("LLM_MODEL") or cfg.get("llm.model", "gpt-4o-mini")
-        self.api_key = get_env_first(["OPENAI_API_KEY", "4SAPI_API_KEY"])
-        self.base_url = get_env_first(["OPENAI_BASE_URL", "4SAPI_BASE_URL"])
+        self.api_key = get_env_first(["OPENAI_API_KEY", "4SAPI_API_KEY", "API_SECRET_KEY"])
+        self.base_url = get_env_first(["OPENAI_BASE_URL", "4SAPI_BASE_URL"]) or base_url
         self.temperature = float(cfg.get("llm.temperature", 0.1))
         self.max_tokens = int(cfg.get("llm.max_tokens", 300))
         self.timeout = float(cfg.get("llm.request_timeout", 120))
@@ -34,7 +34,7 @@ class LLMClient:
                 raise RuntimeError("请先安装 openai>=1.30：pip install -r requirements.txt") from exc
             if not self.api_key:
                 raise RuntimeError(
-                    "未找到 API Key。请设置环境变量 OPENAI_API_KEY（或 4SAPI_API_KEY），不要写入配置文件。"
+                    "未找到 API Key。请设置环境变量 API_SECRET_KEY（或 OPENAI_API_KEY / 4SAPI_API_KEY），不要写入配置文件。"
                 )
             kwargs: Dict[str, Any] = {"api_key": self.api_key, "timeout": self.timeout}
             if self.base_url:
