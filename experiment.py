@@ -120,7 +120,10 @@ class Generator:
             temperature=self.temperature,
             max_tokens=self.max_tokens,
         )
-        return (response.choices[0].message.content or "").strip()
+        answer = (response.choices[0].message.content or "").strip()
+        if not answer:
+            raise ValueError("Empty API response, skipping cache write")
+        return answer
 
 
 class SemanticCache:

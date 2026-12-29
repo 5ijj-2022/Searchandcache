@@ -1,5 +1,7 @@
 # Searchandcache
 
+> 使用已有 runs/seed12 和本地 Contriever 时，请看 [Bitext + GPTCache 基线运行说明](BITEXT_CACHE.md)。
+
 基于检索增强生成（RAG）与语义缓存（GPTCache）的可靠性及安全性研究实验。
 
 本仓库针对两项上游论文源码（`DisarmRAG-poisoning-attack-main`、`Cache_Me_Catch_You-main`）开展**离线可复现实验**，重点研究：

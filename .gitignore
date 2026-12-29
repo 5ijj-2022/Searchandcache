@@ -17,3 +17,8 @@ venv/
 .vscode/
 .idea/
 .DS_Store
+
+inputs/
+models/
+runs/
+config.local.toml
