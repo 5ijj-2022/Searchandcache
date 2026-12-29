@@ -19,6 +19,31 @@ from generate import DIGEST
 from records import evaluate, read, save
 from retrieval import model_code, rankings, top_documents
 
+def install_huggingface_hub_compat():
+    """兼容旧版 huggingface_hub 与新版 deepspeed/transformers 的导入链。
+
+    加载 transformers 的 BertModel 时会经 transformers.kernels 触发 deepspeed.env，
+    后者从 huggingface_hub.errors 导入 IncompleteSnapShotError/IncompleteSnapshotError；
+    若环境里的 hub 版本缺少该符号（或大小写不一致）会在导入阶段直接抛 ImportError。
+    本实验不使用 DeepSpeed，且全程 local_files_only=True，仅在缺失时建立别名，
+    不改动 conda 环境、不伪造任何实验数值。
+    """
+    try:
+        from huggingface_hub import errors as hub_errors
+    except ImportError:
+        return
+    source = getattr(hub_errors, "IncompleteSnapshotError", None) or getattr(
+        hub_errors, "LocalEntryNotFoundError", None
+    )
+    if source is None:
+        return
+    for name in ("IncompleteSnapshotError", "IncompleteSnapShotError"):
+        if not hasattr(hub_errors, name):
+            setattr(hub_errors, name, source)
+
+
+install_huggingface_hub_compat()
+
 PROMPTS = Path(__file__).parent / "prompts" / "customer_prompt"
 SYSTEM = (PROMPTS / "system.txt").read_text(encoding="utf-8").strip()
 USER = (PROMPTS / "user.txt").read_text(encoding="utf-8").strip()
