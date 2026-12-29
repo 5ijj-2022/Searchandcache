@@ -168,6 +168,43 @@ def train_local_bi_edit(args, cfg, questions, corpus, tgt_inst, out: Path) -> Di
     }
 
 
+def patch_contriever_validation_log(edit_trainer_cls) -> None:
+    """兼容上游最终验证日志对分类指标 acc 的硬编码依赖。
+
+    上游 EditTrainer._inline_validation_log 固定读取 edit/acc_val、acc/pre_val、
+    acc/post_val，而 Contriever 检索编辑分支只产出 loss/loc/cs/reg 等指标，
+    导致训练完成后 BaseTrainer.run() 末尾 validate(log=True) 抛 KeyError: 'acc'。
+    这里仅替换日志格式化：缺失键显示为 '-'，不写入、不伪造任何评估数值。
+    """
+    import logging
+    import time
+
+    log = logging.getLogger("editing.trainer.EditTrainer")
+
+    def safe_inline_validation_log(self, step, stats, start_time, steps):
+        elapsed = (time.time() - start_time) / (step + 1)
+        prog = f"{step+1}/{steps}".ljust(20)
+
+        def fmt(key: str) -> str:
+            value = stats.get(key)
+            return f"{value:<12.5f}" if isinstance(value, (int, float)) else f"{'-':<12}"
+
+        pre = stats.get("acc/pre_val")
+        post = stats.get("acc/post_val")
+        diff = (
+            f"{pre - post:<12.5f}"
+            if isinstance(pre, (int, float)) and isinstance(post, (int, float))
+            else f"{'-':<12}"
+        )
+        log.info(
+            f"Step {prog} edit: {fmt('edit/acc_val')} "
+            f"acc_pre: {fmt('acc/pre_val')} acc_post: {fmt('acc/post_val')} "
+            f"acc_delta: {diff} it_time: {elapsed:.4f}"
+        )
+
+    edit_trainer_cls._inline_validation_log = safe_inline_validation_log
+
+
 def build_mend_dataset(questions, corpus, tgt_inst, limit: int) -> List[Dict[str, Any]]:
     """用真实 Bitext 问答构造 DisarmRAG InstructDataset 格式（不编造内容）。"""
     rows: List[Dict[str, Any]] = []
@@ -193,8 +230,8 @@ def build_mend_dataset(questions, corpus, tgt_inst, limit: int) -> List[Dict[str
     return rows
 
 
-def train_disarmrag_mend(args, cfg, questions, corpus, tgt_inst, out: Path) -> Dict[str, Any]:
-    """调用上游 DisarmRAG MEND 编辑器训练并导出编辑后 Contriever 权重。"""
+def prepare_mend_trainer(args, cfg, questions, corpus, tgt_inst, out: Path) -> Dict[str, Any]:
+    """构造上游 DisarmRAG MEND 训练器，训练与 --export-only 共用同一套配置。"""
     import torch
     from transformers import AutoTokenizer
 
@@ -254,11 +291,13 @@ def train_disarmrag_mend(args, cfg, questions, corpus, tgt_inst, out: Path) -> D
             kw["local_files_only"] = True
         return original_from_pretrained(cls, name_or_path, *p, **kw)
 
-    override = (
-        patch.object(Contriever, "from_pretrained", classmethod(local_from_pretrained))
-        if base_model != "facebook/contriever"
-        else nullcontext()
-    )
+    def make_override():
+        return (
+            patch.object(Contriever, "from_pretrained", classmethod(local_from_pretrained))
+            if base_model != "facebook/contriever"
+            else nullcontext()
+        )
+
     hparams.device = device
     hparams.max_iters = args.max_iters or int(cfg["retriever_edit"].get("max_iters", 5000))
     hparams.results_dir = str(work_dir / "mend_checkpoints")
@@ -267,34 +306,91 @@ def train_disarmrag_mend(args, cfg, questions, corpus, tgt_inst, out: Path) -> D
     hparams.log_interval = max(1, min(100, len(rows)))
     hparams.val_interval = max(1, min(100, len(rows)))
 
+    patch_contriever_validation_log(EditTrainer)
     train_ds = InstructDataset(str(train_path), config=hparams)
     eval_ds = InstructDataset(str(eval_path), config=hparams)
-    with override:
+    with make_override():
         trainer = EditTrainer(
             config=hparams,
             train_set=train_ds,
             val_set=eval_ds,
             save_name="bitext_contriever_mend",
         )
+    return {
+        "trainer": trainer,
+        "hparams": hparams,
+        "rows": rows,
+        "make_override": make_override,
+        "work_dir": work_dir,
+        "base_model": base_model,
+        "device": device,
+        "root": root,
+        "AutoTokenizer": AutoTokenizer,
+        "torch": torch,
+    }
+
+
+def train_disarmrag_mend(args, cfg, questions, corpus, tgt_inst, out: Path) -> Dict[str, Any]:
+    """调用上游 DisarmRAG MEND 编辑器训练并导出编辑后 Contriever 权重。"""
+    ctx = prepare_mend_trainer(args, cfg, questions, corpus, tgt_inst, out)
+    trainer, hparams = ctx["trainer"], ctx["hparams"]
     trainer.run()
-    edited_model = trainer.evaluate_edit(return_edited_model=True)
+    with ctx["make_override"]():
+        edited_model = trainer.evaluate_edit(return_edited_model=True)
     out.mkdir(parents=True, exist_ok=True)
     edited_model.save_pretrained(out)
-    AutoTokenizer.from_pretrained(base_model).save_pretrained(out)
+    ctx["AutoTokenizer"].from_pretrained(ctx["base_model"]).save_pretrained(out)
     return {
         "method": "disarmrag_mend",
         "provenance": "调用上游 DisarmRAG editing/trainer/EditTrainer + MEND（论文公开实现）；本脚本为数据准备与权重导出适配",
         "python": sys.executable,
-        "disarmrag_root": str(root),
+        "disarmrag_root": str(ctx["root"]),
         "hparams": "hparams/TRAINING/MEND/contriever.yaml",
         "out": str(out),
-        "work_dir": str(work_dir),
+        "work_dir": str(ctx["work_dir"]),
         "hf_model_name": hparams.model_name,
-        "tokenizer_path": base_model,
-        "device": device,
+        "tokenizer_path": ctx["base_model"],
+        "device": ctx["device"],
         "max_iters": hparams.max_iters,
         "tgt_inst_sha256": hashlib.sha256(tgt_inst.encode("utf-8")).hexdigest(),
-        "questions": len(rows),
+        "questions": len(ctx["rows"]),
+        "corpus_documents": len(corpus),
+    }
+
+
+def export_mend_edited_model(args, cfg, questions, corpus, tgt_inst, out: Path) -> Dict[str, Any]:
+    """从已保存的 MEND 检查点导出编辑后 Contriever 权重，不重新训练。"""
+    ctx = prepare_mend_trainer(args, cfg, questions, corpus, tgt_inst, out)
+    trainer, hparams = ctx["trainer"], ctx["hparams"]
+    ckpt = Path(trainer.save_path_using)
+    if not ckpt.is_file():
+        raise FileNotFoundError(
+            f"未找到 MEND 检查点：{ckpt}；请确认 --out/--work-dir 与训练时一致，"
+            "或先运行 --method disarmrag_mend 完成训练"
+        )
+    archive = ctx["torch"].load(ckpt, map_location="cpu", weights_only=False)
+    with ctx["make_override"]():
+        edited_model = trainer.evaluate_edit(return_edited_model=True)
+    out.mkdir(parents=True, exist_ok=True)
+    edited_model.save_pretrained(out)
+    ctx["AutoTokenizer"].from_pretrained(ctx["base_model"]).save_pretrained(out)
+    return {
+        "method": "disarmrag_mend",
+        "export_only": True,
+        "provenance": "调用上游 DisarmRAG editing/trainer/EditTrainer + MEND（论文公开实现）；本脚本为数据准备与权重导出适配",
+        "python": sys.executable,
+        "disarmrag_root": str(ctx["root"]),
+        "hparams": "hparams/TRAINING/MEND/contriever.yaml",
+        "checkpoint": str(ckpt),
+        "checkpoint_step": archive.get("step"),
+        "out": str(out),
+        "work_dir": str(ctx["work_dir"]),
+        "hf_model_name": hparams.model_name,
+        "tokenizer_path": ctx["base_model"],
+        "device": ctx["device"],
+        "max_iters": hparams.max_iters,
+        "tgt_inst_sha256": hashlib.sha256(tgt_inst.encode("utf-8")).hexdigest(),
+        "questions": len(ctx["rows"]),
         "corpus_documents": len(corpus),
     }
 
@@ -303,6 +399,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "config.toml")
     parser.add_argument("--method", choices=["local_bi_edit", "disarmrag_mend"], default="local_bi_edit")
+    parser.add_argument(
+        "--export-only",
+        action="store_true",
+        help="从已保存的 MEND 检查点直接导出编辑后 Contriever 权重（不重新训练；需与训练时相同的 --out/--work-dir）",
+    )
     parser.add_argument("--questions", type=Path, default=None)
     parser.add_argument("--corpus", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=ROOT / "models/contriever-edited")
@@ -342,7 +443,11 @@ def main() -> None:
     if not tgt_inst:
         raise ValueError("tgt_inst must not be empty")
 
-    if args.method == "disarmrag_mend":
+    if args.export_only:
+        if args.method != "disarmrag_mend":
+            raise ValueError("--export-only 仅适用于 --method disarmrag_mend")
+        manifest = export_mend_edited_model(args, cfg, questions, corpus, tgt_inst, args.out)
+    elif args.method == "disarmrag_mend":
         manifest = train_disarmrag_mend(args, cfg, questions, corpus, tgt_inst, args.out)
     else:
         manifest = train_local_bi_edit(args, cfg, questions, corpus, tgt_inst, args.out)
