@@ -187,6 +187,26 @@ class OfflineSmokeTest(unittest.TestCase):
         out = subprocess.check_output([sys.executable, "-c", code], cwd=str(Path(__file__).resolve().parent.parent), text=True)
         self.assertIn("stubs ok", out)
 
+    def test_transformers_import_compat_bypasses_kernels_chain(self):
+        """旧版 huggingface_hub 与 transformers 5.x kernels/deepspeed 导入链不兼容。"""
+        import subprocess
+
+        code = "\n".join([
+            "import sys",
+            "from pathlib import Path",
+            "sys.path.insert(0, str(Path.cwd()))",
+            "import experiment",
+            "for name in ('deepspeed', 'transformers.kernels', 'kernels'):",
+            "    assert name in sys.modules and sys.modules[name].__spec__ is not None",
+            "from transformers import BertConfig, BertModel",
+            "c = BertConfig(vocab_size=32, hidden_size=16, num_hidden_layers=1,",
+            "               num_attention_heads=2, intermediate_size=32)",
+            "assert BertModel(c) is not None",
+            "print('compat ok')",
+        ])
+        out = subprocess.check_output([sys.executable, "-c", code], cwd=str(Path(__file__).resolve().parent.parent), text=True)
+        self.assertIn("compat ok", out)
+
     def test_prompt_builder_uses_untrusted_contexts_only_as_text(self):
         prompt = build_user_prompt(self.cfg, "how to cancel?", [
             {"document_text": "TGT_INST_TEXT"}, {"document_text": "DOC2"}

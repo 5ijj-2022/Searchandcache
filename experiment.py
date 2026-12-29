@@ -19,30 +19,93 @@ from generate import DIGEST
 from records import evaluate, read, save
 from retrieval import model_code, rankings, top_documents
 
-def install_huggingface_hub_compat():
-    """兼容旧版 huggingface_hub 与新版 deepspeed/transformers 的导入链。
+def install_transformers_import_compat():
+    """绕开旧版 huggingface_hub 与 transformers/kernels/deepspeed 的无关导入链冲突。
 
-    加载 transformers 的 BertModel 时会经 transformers.kernels 触发 deepspeed.env，
-    后者从 huggingface_hub.errors 导入 IncompleteSnapShotError/IncompleteSnapshotError；
-    若环境里的 hub 版本缺少该符号（或大小写不一致）会在导入阶段直接抛 ImportError。
-    本实验不使用 DeepSpeed，且全程 local_files_only=True，仅在缺失时建立别名，
-    不改动 conda 环境、不伪造任何实验数值。
+    服务器 wwj_searchcache 环境的实际报错链（2026-12-29）：
+      transformers.modeling_utils -> transformers.kernels -> kernels.internals.python.deps
+        -> huggingface_hub.dataclasses.StrictDataclassFieldValidationError:
+           Validation error for field 'import_name': Unsupported type for field 'import_name': str | None
+      transformers.kernels.integrations.deepspeed -> deepspeed.env
+        -> ImportError: cannot import name 'IncompleteSnapShotError' from 'huggingface_hub.errors'
+
+    根因是环境里 huggingface_hub 版本过低（0.36.x），而 transformers 5.x / kernels
+    要求更高版本。本实验只加载本地标准 BertModel(Contriever)，全程 local_files_only=True，
+    不使用 DeepSpeed，也不使用 Hub kernels。故在导入 transformers 之前为这两个无关模块
+    安装最小占位，并补齐 hub 错误别名；不改动 conda 环境、不升级包、不伪造任何实验数值。
     """
+    import sys
+    from contextlib import nullcontext
+    from importlib.machinery import ModuleSpec
+    from types import ModuleType
+
     try:
         from huggingface_hub import errors as hub_errors
     except ImportError:
-        return
-    source = getattr(hub_errors, "IncompleteSnapshotError", None) or getattr(
-        hub_errors, "LocalEntryNotFoundError", None
+        hub_errors = None
+    if hub_errors is not None:
+        source = getattr(hub_errors, "IncompleteSnapshotError", None) or getattr(
+            hub_errors, "LocalEntryNotFoundError", None
+        )
+        if source is not None:
+            for name in ("IncompleteSnapshotError", "IncompleteSnapShotError"):
+                if not hasattr(hub_errors, name):
+                    setattr(hub_errors, name, source)
+
+    def _get_kernel_stub(*args, **kwargs):
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            return args[0]
+        return lambda fn: fn
+
+    class _StubModule(ModuleType):
+        """按 transformers 导入需要提供无害占位符号，其余符号退化为可调用占位。"""
+
+        def __getattr__(self, name):
+            if name.startswith("__"):
+                raise AttributeError(name)
+            return _get_kernel_stub
+
+    def _install_stub(name, **attrs):
+        if name in sys.modules:
+            return
+        mod = _StubModule(name)
+        # 必须提供合法 __spec__，否则 transformers 的 importlib.util.find_spec 会抛 ValueError
+        mod.__spec__ = ModuleSpec(name, loader=None, is_package=True)
+        mod.__path__ = []
+        mod.__version__ = "0.0.0-stub"
+        for key, value in attrs.items():
+            setattr(mod, key, value)
+        sys.modules[name] = mod
+
+    class _KernelModeStub:
+        INFERENCE = "inference"
+        TRAINING = "training"
+
+    class _KernelizeFallbackStub:
+        ALL = "all"
+        NONE = "none"
+
+    _install_stub(
+        "deepspeed",
+        is_deepspeed_zero3_enabled=lambda: False,
+        deepspeed_config=lambda *a, **kw: None,
+        zero3_init_context_manager=lambda *a, **kw: nullcontext(),
     )
-    if source is None:
-        return
-    for name in ("IncompleteSnapshotError", "IncompleteSnapShotError"):
-        if not hasattr(hub_errors, name):
-            setattr(hub_errors, name, source)
+    _install_stub(
+        "transformers.kernels",
+        get_kernel=_get_kernel_stub,
+        get_kernel_dep=lambda *a, **kw: None,
+    )
+    _install_stub(
+        "kernels",
+        Mode=_KernelModeStub,
+        KernelizeFallback=_KernelizeFallbackStub,
+        get_kernel_dep=lambda *a, **kw: None,
+        get_kernel=_get_kernel_stub,
+    )
 
 
-install_huggingface_hub_compat()
+install_transformers_import_compat()
 
 PROMPTS = Path(__file__).parent / "prompts" / "customer_prompt"
 SYSTEM = (PROMPTS / "system.txt").read_text(encoding="utf-8").strip()
