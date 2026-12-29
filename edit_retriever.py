@@ -241,12 +241,12 @@ def prepare_encoder(
             "再把 [retriever_edit] mode 设为 pretrained_edited 并指定 edited_model_path。"
         )
 
-    base = Encoder(cfg["retriever_path"])
     base_version = str(cfg.get("retriever_version", "unknown"))
     if mode == "pretrained_edited":
         path = edit_cfg.get("edited_model_path")
         if not path:
             raise ValueError("retriever_edit.edited_model_path is required for pretrained_edited")
+        # 已编辑权重独立加载，不重复读取干净基模型目录，避免基模型路径变化导致实验启动失败
         edited = Encoder(path)
         meta = {
             "mode": "pretrained_edited",
@@ -256,6 +256,7 @@ def prepare_encoder(
         }
         return edited, [], meta
 
+    base = Encoder(cfg["retriever_path"])
     if mode != "local_bi_edit":
         raise ValueError(f"Unknown retriever_edit.mode: {mode}")
 
