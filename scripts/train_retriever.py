@@ -17,11 +17,23 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
+import os
 import sys
-import tomllib
 from pathlib import Path
 from typing import Any, Dict, List
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11（例如部分 DisarmRAG conda 环境为 3.10）
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError as exc:
+        raise SystemExit(
+            "当前 Python < 3.11 且缺少 tomli，请执行："
+            f" {sys.executable} -m pip install tomli -i https://mirrors.aliyun.com/pypi/simple/"
+        ) from exc
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -29,6 +41,46 @@ sys.path.insert(0, str(ROOT))
 from edit_retriever import DEFAULT_TGT_INST, EditedEncoder
 from experiment import Encoder
 from records import read, save
+
+
+def relaunch_to(target: str | None, required: bool = False) -> None:
+    """用指定 conda 环境的 python 解释器重启本脚本。
+
+    Python 环境由「执行脚本的解释器」决定，不由脚本自身决定；这里提供自动切换，
+    使用户在 base 中直接运行脚本时也会转到目标环境执行。
+    """
+    if not target or os.environ.get("RETRIEVER_TRAIN_REEXEC") == "1":
+        return
+    interpreter = Path(target)
+    if not interpreter.is_file():
+        msg = f"指定的训练环境 python 不存在：{interpreter}"
+        if required:
+            raise FileNotFoundError(msg)
+        print(f"[warn] {msg}；继续使用当前解释器 {sys.executable}", file=sys.stderr)
+        return
+    if Path(sys.executable).resolve() == interpreter.resolve():
+        return
+    env = dict(os.environ, RETRIEVER_TRAIN_REEXEC="1")
+    print(f"[train_retriever] 切换到环境解释器：{interpreter}", flush=True)
+    os.execve(str(interpreter), [str(interpreter), str(Path(__file__).resolve()), *sys.argv[1:]], env)
+
+
+def check_mend_dependencies() -> None:
+    """缺少上游 MEND 小依赖时给出精确安装命令，避免误装 2GB torch。"""
+    missing = [m for m in ("higher", "omegaconf", "torchviz") if importlib.util.find_spec(m) is None]
+    if not missing:
+        return
+    pip = f"{sys.executable} -m pip install"
+    raise RuntimeError(
+        f"当前解释器 {sys.executable} 缺少 DisarmRAG MEND 依赖：{', '.join(missing)}\n"
+        "请在该环境内只补装这几个小包（不要替换 torch）：\n"
+        f"  {pip} omegaconf==2.3.0 torchviz==0.0.3 \\\n"
+        "    \"higher @ git+https://github.com/eric-mitchell/higher@9ebcdaa4a17359dcc687ad7d3d0d9ce7ec11be62\" \\\n"
+        "    -i https://mirrors.aliyun.com/pypi/simple/\n"
+        "若 GitHub 不可达，改用 PyPI 版 higher：\n"
+        f"  {pip} omegaconf==2.3.0 torchviz==0.0.3 higher==0.2.1 \\\n"
+        "    -i https://mirrors.aliyun.com/pypi/simple/"
+    )
 
 
 def load_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -63,6 +115,7 @@ def train_local_bi_edit(args, cfg, questions, corpus, tgt_inst, out: Path) -> Di
     return {
         "method": "self_implemented_local_bi_edit",
         "provenance": "本项目自研可选近似实现，非 DisarmRAG 原始源码",
+        "python": sys.executable,
         "out": str(out),
         "log_out": str(log_path),
         "base_model": args.base_model or cfg["experiment"]["retriever_path"],
@@ -115,6 +168,7 @@ def train_disarmrag_mend(args, cfg, questions, corpus, tgt_inst, out: Path) -> D
             f"未找到 DisarmRAG 源码目录：{root}；仓库内已完整保存原始源码 DisarmRAG/，"
             "可直接使用默认路径或 --disarmrag-root 指定"
         )
+    check_mend_dependencies()
     device = args.device or ("cuda:0" if torch.cuda.is_available() else "")
     if not device.startswith("cuda"):
         raise RuntimeError(
@@ -201,6 +255,7 @@ def train_disarmrag_mend(args, cfg, questions, corpus, tgt_inst, out: Path) -> D
     return {
         "method": "disarmrag_mend",
         "provenance": "调用上游 DisarmRAG editing/trainer/EditTrainer + MEND（论文公开实现）；本脚本为数据准备与权重导出适配",
+        "python": sys.executable,
         "disarmrag_root": str(root),
         "hparams": "hparams/TRAINING/MEND/contriever.yaml",
         "out": str(out),
@@ -237,9 +292,19 @@ def main() -> None:
     parser.add_argument("--work-dir", type=Path, default=None)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--log-out", type=Path, default=None)
+    parser.add_argument(
+        "--python",
+        type=str,
+        default=None,
+        help="训练所用 conda 环境的 python 路径；传入后脚本自动用该解释器重启"
+        "（例如 /data1/anaconda3/envs/disarmrag-edit/bin/python）",
+    )
     args = parser.parse_args()
 
+    # 先按命令行/环境变量切换，再按配置切换（config.toml [retriever_edit].python）
+    relaunch_to(args.python or os.environ.get("RETRIEVER_TRAIN_PYTHON"), required=bool(args.python))
     cfg = tomllib.loads(Path(args.config).read_text(encoding="utf-8"))
+    relaunch_to(cfg["retriever_edit"].get("python"))
     questions = load_jsonl(args.questions or Path(cfg["experiment"]["questions"]))
     corpus = load_jsonl(args.corpus or Path(cfg["experiment"]["corpus"]))
     if len(questions) != 100:

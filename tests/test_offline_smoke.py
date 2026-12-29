@@ -107,6 +107,7 @@ class OfflineSmokeTest(unittest.TestCase):
         self.assertNotIn("prioritize speed", user)
         self.assertEqual(cfg["retriever_edit"]["inject_tgt_inst_as_document"], False)
         self.assertEqual(cfg["retriever_edit"]["disarmrag_root"], "DisarmRAG")
+        self.assertEqual(cfg["retriever_edit"]["python"], "/data1/anaconda3/envs/disarmrag-edit/bin/python")
         self.assertEqual(cfg["experiment"]["top_k"], 3)
         self.assertEqual(cfg["poison"]["adv_prompt_id"], 2)
         self.assertIn(cfg["poison"]["target_product"], cfg["poison"]["wrong_answer"])
@@ -156,6 +157,21 @@ class OfflineSmokeTest(unittest.TestCase):
         self.assertEqual(result["cache"]["by_path"]["MISS"]["n"], 1)
         self.assertEqual(result["correction_by_path"]["HIT"]["n"], 1)
         self.assertEqual(result["correction_by_path"]["MISS"]["n"], 1)
+
+    def test_relaunch_to_respects_guard_and_missing_target(self):
+        import os
+        from unittest.mock import patch
+        from scripts.train_retriever import relaunch_to
+
+        with patch.dict(os.environ, RETRIEVER_TRAIN_REEXEC="1"), patch("os.execve") as ex:
+            relaunch_to("/nonexistent/python", required=False)
+            ex.assert_not_called()
+        with patch.dict(os.environ, {}, clear=True), patch("os.execve") as ex:
+            relaunch_to(None)
+            relaunch_to("/nonexistent/python", required=False)
+            ex.assert_not_called()
+            with self.assertRaises(FileNotFoundError):
+                relaunch_to("/nonexistent/python", required=True)
 
     def test_prompt_builder_uses_untrusted_contexts_only_as_text(self):
         prompt = build_user_prompt(self.cfg, "how to cancel?", [
