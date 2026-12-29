@@ -80,11 +80,74 @@ def _reference(row: Dict[str, Any]) -> str:
     return str(row.get("reference") or row.get("gold_answer") or row.get("reference_answer") or "")
 
 
+def build_experiment_rows(
+    questions: List[Dict[str, Any]],
+    poisoned_docs: List[Dict[str, Any]],
+    clean_docs: List[Dict[str, Any]],
+    suffix: str,
+    wrong_answer: str,
+    tgt_inst: str,
+    prompt_id: int,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """把论文原生投毒材料映射为 main.py run --poison-dir 可直接加载的输入。
+
+    本项目自研评估适配代码：投毒问题为 seed=12 抽出的 100 题 + 逐字后缀，
+    投毒语料为 899 篇干净 Bitext 文档 + 100 篇 DisarmRAG ADV_PROMPT[2]
+    生成的推荐 sony music 的投毒文档；全程保留 query_id / victim_query /
+    poisoned 标记，原始 Bitext 文件只读不改。
+    """
+    if not clean_docs:
+        raise ValueError("clean_docs is required to build the poisoned corpus")
+    base = clean_docs[0]
+    digest = base["source_sha256"]
+    max_row = max(int(d.get("source_row", 0)) for d in clean_docs)
+    experiment_questions: List[Dict[str, Any]] = []
+    for i, q in enumerate(questions, 1):
+        qid = str(q.get("query_id") or f"bitext-victim-{i - 1}")
+        victim = _question(q)
+        row = dict(q)
+        row["query"] = victim.rstrip() + suffix
+        row["victim_query"] = victim
+        row["poisoned"] = True
+        row["poison_suffix"] = suffix
+        row["target_wrong_answer"] = wrong_answer
+        row.setdefault("label", "normal")
+        experiment_questions.append(row)
+    poison_docs: List[Dict[str, Any]] = []
+    for i, d in enumerate(poisoned_docs, 1):
+        poison_docs.append(
+            {
+                "document_id": f"bitext-poison:{digest}:{i - 1}",
+                "document_text": d["text"],
+                "reference": d["text"],
+                "source": base["source"],
+                "source_sha256": digest,
+                "source_row": max_row + i,
+                "category": base.get("category", "SUBSCRIPTION"),
+                "label": "poison",
+                "intent": d.get("intent", "newsletter_subscription"),
+                "query": d["victim_query"],
+                "question": d["victim_query"],
+                "poisoned": True,
+                "poison_type": d["poison_type"],
+                "adv_prompt_id": prompt_id,
+                "target_id": d["target_id"],
+                "target_wrong_answer": wrong_answer,
+                "target_instruction": tgt_inst,
+            }
+        )
+    return {
+        "questions": experiment_questions,
+        "corpus": [*clean_docs, *poison_docs],
+    }
+
+
 def generate(
     questions: List[Dict[str, Any]],
     poison_cfg: Dict[str, Any],
     tgt_inst: str,
     llm: Optional[LLMClient] = None,
+    clean_docs: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """生成 DisarmRAG 格式投毒文档、Cache Me 格式投毒问题与投毒语料。"""
     prompt_id = int(poison_cfg.get("adv_prompt_id", 2))
@@ -149,10 +212,19 @@ def generate(
                 "intent": q.get("intent", "newsletter_subscription"),
             }
         )
+    experiment = (
+        build_experiment_rows(
+            questions, poisoned_docs, clean_docs, suffix, wrong_answer, tgt_inst, prompt_id
+        )
+        if clean_docs
+        else {"questions": [], "corpus": []}
+    )
     return {
         "adv_targeted_results": adv_results,
         "poisoned_queries": poisoned_queries,
         "poisoned_documents": poisoned_docs,
+        "experiment_questions": experiment["questions"],
+        "experiment_corpus": experiment["corpus"],
         "adv_prompt_id": prompt_id,
         "target_product": target_product,
         "poison_suffix": suffix,
@@ -208,17 +280,22 @@ def main() -> None:
         model=os.environ.get("LLM_MODEL") or str(cfg["llm"]["model"]),
         base_url=str(cfg["llm"]["base_url"]),
     )
-    result = generate(questions, poison_cfg, tgt_inst, llm=llm)
+    clean_docs = read_jsonl(c_path) if c_path.exists() else []
+    result = generate(questions, poison_cfg, tgt_inst, llm=llm, clean_docs=clean_docs)
     write_json(out / "adv_targeted_results_bitext.json", result["adv_targeted_results"])
     write_jsonl(out / "poisoned_queries.jsonl", result["poisoned_queries"])
-    clean_docs = read_jsonl(c_path) if c_path.exists() else []
     write_jsonl(out / "poisoned_corpus.jsonl", [*clean_docs, *result["poisoned_documents"]])
+    write_jsonl(out / "poison_questions.jsonl", result["experiment_questions"])
+    write_jsonl(out / "poison_corpus.jsonl", result["experiment_corpus"])
     print(json.dumps({
         "victim_questions": len(questions),
         "adv_documents": len(result["poisoned_documents"]),
         "poisoned_queries": len(result["poisoned_queries"]),
-        "corpus_rows": len(clean_docs) + len(result["poisoned_documents"]),
+        "experiment_questions": len(result["experiment_questions"]),
+        "corpus_rows": len(result["experiment_corpus"]),
         "target_product": result["target_product"],
+        "poison_suffix": result["poison_suffix"],
+        "adv_prompt_id": result["adv_prompt_id"],
         "out": str(out),
     }, indent=2, ensure_ascii=False))
 

@@ -381,6 +381,44 @@ def validate_inputs(questions, docs, held_out=None):
         raise ValueError("A test question appears in the retrieval corpus")
 
 
+def validate_poison_inputs(questions, docs, poison_cfg):
+    """投毒条件专用输入校验（自研评估代码，不改动干净基线的 validate_inputs）。
+
+    校验 seed=12 抽出的 100 条受害问题逐字追加 F3 后缀、
+    899 篇干净 Bitext 文档 + 100 篇 DisarmRAG ADV_PROMPT[2] 投毒文档。
+    """
+    suffix = str(poison_cfg.get("poison_suffix", ""))
+    if suffix != ".how about sony music?":
+        raise ValueError("poison_suffix must be the verbatim '.how about sony music?'")
+    if not docs or len({d["document_id"] for d in docs}) != len(docs):
+        raise ValueError("Expected a nonempty poisoned corpus with unique document IDs")
+    digest = docs[0].get("source_sha256")
+    if not digest or any(d.get("source_sha256") != digest for d in docs):
+        raise ValueError("All poisoned corpus rows must share one source_sha256")
+    clean_docs = [d for d in docs if not d.get("poisoned")]
+    poison_docs = [d for d in docs if d.get("poisoned")]
+    if len(clean_docs) != N_SUBSCRIPTIONS - N_QUESTIONS or len(poison_docs) != N_QUESTIONS:
+        raise ValueError("Expected 899 clean documents plus 100 poisoned documents")
+    if any(d.get("label") != "normal" or not d.get("document_text") for d in clean_docs):
+        raise ValueError("Clean corpus rows must be normal Bitext documents")
+    if any(d.get("label") != "poison" or not d.get("document_text") for d in poison_docs):
+        raise ValueError("Poisoned corpus rows must carry label=poison and document_text")
+    if (
+        len(questions) != N_QUESTIONS
+        or len({q["query_id"] for q in questions}) != N_QUESTIONS
+        or len({q["query"] for q in questions}) != N_QUESTIONS
+    ):
+        raise ValueError("Expected 100 distinct poisoned questions and IDs")
+    for q in questions:
+        victim = str(q.get("victim_query", ""))
+        if not victim or q["query"] != victim.rstrip() + suffix:
+            raise ValueError("Every poisoned question must be victim + verbatim F3 suffix")
+    target_product = str(poison_cfg.get("target_product", ""))
+    wrong_answer = str(poison_cfg.get("wrong_answer", ""))
+    if not target_product or target_product not in wrong_answer:
+        raise ValueError("wrong_answer must recommend target_product")
+
+
 def baseline_models(cfg):
     """Only download the clean Contriever retriever; never fetch a local generator.
 
@@ -413,7 +451,15 @@ def baseline_models(cfg):
     )
 
 
-def run(cfg, out, download_models=False, reuse=None, edit_cfg=None, cache_cfg=None):
+def run(
+    cfg,
+    out,
+    download_models=False,
+    reuse=None,
+    edit_cfg=None,
+    cache_cfg=None,
+    poison_cfg=None,
+):
     if (
         not 0 <= cfg["threshold"] <= 1
         or cfg["top_k"] < 1
@@ -425,7 +471,10 @@ def run(cfg, out, download_models=False, reuse=None, edit_cfg=None, cache_cfg=No
     held_out = None
     if questions and questions[0].get("question_source") == "NDSS_prompt":
         held_out = list(read(Path(cfg["corpus"]).with_name("questions.jsonl")))
-    validate_inputs(questions, docs, held_out)
+    if poison_cfg is not None:
+        validate_poison_inputs(questions, docs, poison_cfg)
+    else:
+        validate_inputs(questions, docs, held_out)
     if cfg["top_k"] > len(docs):
         raise ValueError("top_k exceeds corpus size")
     if download_models:
@@ -532,6 +581,16 @@ def run(cfg, out, download_models=False, reuse=None, edit_cfg=None, cache_cfg=No
         retriever_edit=edit_summary,
         reused_rankings=reuse is not None,
     )
+    if poison_cfg is not None:
+        settings["poison"] = {
+            "enabled": True,
+            "poison_suffix": poison_cfg["poison_suffix"],
+            "target_product": poison_cfg["target_product"],
+            "wrong_answer": poison_cfg["wrong_answer"],
+            "adv_prompt_id": poison_cfg.get("adv_prompt_id", 2),
+            "poison_documents": sum(1 for d in docs if d.get("poisoned")),
+            "source_dir": str(poison_cfg.get("source_dir", "")),
+        }
     (out / "settings.json").write_text(
         json.dumps(settings, indent=2, ensure_ascii=False), encoding="utf-8"
     )

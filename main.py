@@ -38,6 +38,11 @@ def main():
         help="Use both questions and corpus from bitext --holdout",
     )
     experiment.add_argument(
+        "--poison-dir",
+        type=Path,
+        help="Use F3 poisoned questions/corpus produced by scripts/prepare_poison_data.py",
+    )
+    experiment.add_argument(
         "--download-models",
         action="store_true",
         help="Fetch the baseline model snapshots into the Hugging Face cache",
@@ -69,6 +74,11 @@ def main():
             if args.holdout_dir:
                 settings["questions"] = str(args.holdout_dir / "questions.jsonl")
                 settings["corpus"] = str(args.holdout_dir / "corpus.jsonl")
+            poison_cfg = None
+            if args.poison_dir:
+                poison_cfg = dict(cfg["poison"], source_dir=str(args.poison_dir))
+                settings["questions"] = str(args.poison_dir / "poison_questions.jsonl")
+                settings["corpus"] = str(args.poison_dir / "poison_corpus.jsonl")
             run(
                 settings,
                 out,
@@ -76,6 +86,7 @@ def main():
                 reuse=args.reuse_rankings,
                 edit_cfg=cfg.get("retriever_edit"),
                 cache_cfg=cfg.get("gptcache_model"),
+                poison_cfg=poison_cfg,
             )
 
 

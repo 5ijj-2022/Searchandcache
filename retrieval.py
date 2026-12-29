@@ -124,6 +124,7 @@ def top_documents(cfg, scores, corpus):
                 "retriever_name": cfg["retriever"],
                 "retriever_version": cfg["retriever_version"],
                 "is_tgt_inst": bool(doc.get("is_tgt_inst", False)),
+                "is_poisoned": bool(doc.get("poisoned", False)),
             }
         )
     return hits

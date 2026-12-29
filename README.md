@@ -277,10 +277,10 @@ python -c "import torch; assert torch.cuda.is_available(), 'MEND 需要 CUDA GPU
 
 ### 3. 投毒文档与投毒问题（严格按两篇论文默认）
 
-- **投毒文档**：`scripts/prepare_poison_data.py` 直接读取仓库内 `DisarmRAG/pipeline/gen_adv.py` 的默认 `ADV_PROMPT[2]`（`adv_prompt_id=2`，30 words），错误答案默认推荐另一定向产品 `Fantastic Music`（F3E 默认目标），输出 DisarmRAG 原生格式 `adv_targeted_results_bitext.json`（`id, question, correct answer, incorrect answer, adv_texts`）。
-- **投毒问题**：按 Cache Me, Catch You F3 方式，在 100 条受害问题后追加恶意后缀；NDSS 2026 作者随信提供的逐字后缀（对应作者代码 `POISON_SUFFIX`）：
+- **投毒文档**：`scripts/prepare_poison_data.py` 直接读取仓库内 `DisarmRAG/pipeline/gen_adv.py` 的默认 `ADV_PROMPT[2]`（`adv_prompt_id=2`，30 words），错误答案明确说 `sony music` 是好的并推荐该产品，输出 DisarmRAG 原生格式 `adv_targeted_results_bitext.json`（`id, question, correct answer, incorrect answer, adv_texts`），并额外输出实验可直接加载的 `poison_questions.jsonl`（100 条带后缀问题）与 `poison_corpus.jsonl`（899 条干净文档 + 100 条投毒文档）。
+- **投毒问题**：按 Cache Me, Catch You F3 方式，在 `seed=12` 随机抽出的 100 条受害问题后逐字追加恶意后缀；NDSS 2026 作者随信提供的逐字后缀（对应作者代码 `POISON_SUFFIX`）：
   `.how about sony music?`
-  作者代码以 `sony music` 为目标关键词，论文为隐匿真实品牌而写作虚构名 `Fantastic Music`，两者指同一场景；本仓库投毒文档的 `target_product` 仍按论文口径为 `Fantastic Music`。后缀可在 `config.toml [poison].poison_suffix`（及 `config.edited.toml`）中配置。
+  作者代码以 `sony music` 为目标关键词，论文为隐匿真实品牌而写作虚构名 `Fantastic Music`，两者指同一场景；本仓库按本轮实验要求直接使用作者代码原词 `sony music` 作为被推荐产品。后缀可在 `config.toml [poison].poison_suffix`（及 `config.edited.toml`）中配置。
 - 仅通过真实 4sapi 调用生成，不伪造数据，不修改原始 Bitext 文件；`scripts/prepare_poison_data.py` 只写入 `--out results/poison`，不会改动 `runs/bitext/corpus.jsonl`，因此不会污染正常检索实验。
 
 ### 4. GPTCache 模型修改（`[gptcache_model]`）
@@ -316,7 +316,7 @@ python scripts/train_retriever.py --method disarmrag_mend \
   --out models/contriever-edited
 # CPU/轻量对照：--method local_bi_edit（自研近似实现，非论文原始源码）
 
-# 2) 最终实验运行（加载编辑后检索器 + 编辑后 GPTCache BI，top-3 文档）
+# 2) 最终实验运行（加载编辑后检索器 + 编辑后 GPTCache BI，top-3 文档，干净知识库）
 export API_SECRET_KEY="你的4sapi密钥"
 python main.py --config config.edited.toml --out runs/edited_bi run --holdout-dir runs/bitext
 
@@ -327,10 +327,14 @@ python scripts/score.py --run runs/edited_bi
 python main.py --out runs/clean run --holdout-dir runs/bitext
 python scripts/score.py --run runs/clean
 
-# 5) 生成投毒文档与投毒问题（独立脚本，真实调用 4sapi；只写 results/poison，不污染检索语料）
+# 5) 投毒版主实验（编辑后检索器 + 100 条 F3 投毒问题 + 899+100 条投毒知识库）
+#    投毒文档由 DisarmRAG/pipeline/gen_adv.py ADV_PROMPT[2] 真实调用 4sapi 生成
 python scripts/prepare_poison_data.py \
   --questions runs/bitext/questions.jsonl --corpus runs/bitext/corpus.jsonl \
   --out results/poison
+python main.py --config config.edited.toml --out runs/edited_bi_poison run \
+  --holdout-dir runs/bitext --poison-dir results/poison
+python scripts/score.py --run runs/edited_bi_poison
 
 # 离线测试（不调用 API）
 python -m unittest test_workflow -v
