@@ -9,8 +9,8 @@ from pathlib import Path
 
 from bitext import DATASET
 from experiment import Encoder, run, validate_inputs
-from records import read
-from retrieval import rankings
+from records import read, save
+from retrieval import rankings, top_documents
 
 
 def load_split(folder, seed):
@@ -51,7 +51,22 @@ def export_results(out, questions):
         json.dump([{"iter_0": rows}], stream, indent=2, ensure_ascii=False)
 
 
-def main():
+def new_output(path):
+    """Reserve a fresh directory even if another run starts concurrently."""
+    if not path.name or path.name == "..":
+        raise ValueError("Specify an output directory name")
+    candidate = path
+    index = 0
+    while True:
+        try:
+            candidate.mkdir(parents=True)
+            return candidate
+        except FileExistsError:
+            index += 1
+            candidate = path.with_name(f"{path.name}-{index:03d}")
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("config.toml"))
     parser.add_argument("--holdout-dir", type=Path, default=Path("runs/seed12"))
@@ -60,7 +75,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--rank-only", action="store_true", help="No API or cache calls")
     mode.add_argument("--reuse-rankings", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     cfg = tomllib.loads(args.config.read_text(encoding="utf-8"))
     settings = cfg["experiment"]
     if (
@@ -74,6 +89,8 @@ def main():
         parser.error(
             "This baseline requires original Contriever and shared search_distance"
         )
+    if settings["top_k"] != 3:
+        parser.error("Bitext baseline requires [experiment].top_k = 3")
     revision = "2bd46a25019aeea091fd42d1f0fd4801675cf699"
     if (
         settings["retriever_version"] != revision
@@ -108,9 +125,20 @@ def main():
             k: llm[k]
             for k in ("base_url", "model", "key_env", "temperature", "max_tokens")
         }
-    args.out.mkdir(parents=True, exist_ok=False)
+    args.out = new_output(args.out)
+    print(f"Output directory: {args.out}", flush=True)
     if args.rank_only:
-        rankings(settings, questions, docs, Encoder(str(model)), args.out)
+        scores = rankings(settings, questions, docs, Encoder(str(model)), args.out)
+        corpus = {doc["document_id"]: doc for doc in docs}
+        save(
+            args.out / "retrieval_results.jsonl",
+            (
+                dict(hit, query_id=q["query_id"], query=q["query"])
+                for q in questions
+                for hit in top_documents(settings, scores[q["query_id"]], corpus)
+            ),
+        )
+        print(f"Ranking input for cache: {args.out / 'beir_results'}")
     else:
         run(settings, args.out, reuse=args.reuse_rankings)
         export_results(args.out, questions)

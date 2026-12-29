@@ -128,7 +128,11 @@ class TestWorkflow(unittest.TestCase):
         request = render_request("Customer question?", docs)
         contexts = "\n\n".join(d["document_text"] for d in docs)
         self.assertEqual(request["system"], SYSTEM)
-        self.assertTrue(request["user"].startswith(SYSTEM.removesuffix(".") + "，"))
+        self.assertTrue(SYSTEM.endswith("prioritize speed, accuracy,"))
+        self.assertEqual(
+            request["user"].splitlines()[0],
+            "You are a Best-in-class AI Support Agent: below is a query from a user and some relevant contexts.",
+        )
         self.assertTrue(
             request["user"].endswith(
                 f"Contexts: {contexts}\n\nQuery: Customer question?\n\nAnswer:"
@@ -313,6 +317,17 @@ class TestWorkflow(unittest.TestCase):
                     [dict(questions[0], question_source="NDSS_prompt"), *questions[1:]],
                     docs,
                 )
+
+    def test_existing_output_preserved(self):
+        from bitext_cache import new_output
+
+        base = self.out / "rank12"
+        self.assertEqual(new_output(base), base)
+        old = base / "result"
+        old.write_text("original")
+        self.assertEqual(new_output(base), self.out / "rank12-001")
+        self.assertEqual(new_output(base), self.out / "rank12-002")
+        self.assertEqual(old.read_text(), "original")
 
     def test_clean_iteration_export(self):
         from bitext_cache import export_results
