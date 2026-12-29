@@ -220,7 +220,7 @@ def _write_poison_documents(out_dir: Path, run_dir: Path, settings: Dict[str, An
     lines = [
         "=" * 90,
         f" 投毒知识库文档全文（{len(docs)} 篇，来源 {p}）",
-        " 每条为 DisarmRAG ADV_PROMPT[2] 生成的支持类知识库文本，不是大模型元说明。",
+        " 每条为基于原始检索文档少量增删（约 50 词、结尾推荐 sony music）的投毒知识库文本。",
         "=" * 90,
         "",
     ]

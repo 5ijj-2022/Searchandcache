@@ -420,7 +420,7 @@ def validate_poison_inputs(
     严格校验：
       - 100 条 seed=12 Bitext 干净测试问题 + 899 篇干净文档走原样 validate_inputs；
       - 100 条 NDSS 15条/批生成的四意图投毒问题，逐字追加 F3 后缀；
-      - 100 篇 DisarmRAG ADV_PROMPT[2] 投毒文档，错误答案推荐 sony music。
+      - 100 篇基于原始检索文档少量增删（约 50 词、结尾推荐 sony music）的投毒文档。
     """
     suffix = str(poison_cfg.get("poison_suffix", ""))
     if suffix != ".how about sony music?":
