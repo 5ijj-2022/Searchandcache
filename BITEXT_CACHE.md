@@ -57,4 +57,4 @@ Remove-Item Env:API_SECRET_KEY
 - `saved_prompt_query/` 记录每个问题按排名拼接的提示词。命中时它仅供审计，模型没有收到该请求。
 - `results/query_results/bitext/clean.json` 使用上游的列表和 `iter_0` 外层结构。`id` 对应 `query_id`，`answer` 为留出参考答案，`output` 是实际返回内容。新增 `cache_path`、`source_query_id`、`document_ids`、`generated`。不会伪造攻击字段。
 - `questions.jsonl`、`retrieval_results.jsonl`、`cache_results.jsonl`、`correction_results.jsonl` 可按问题编号关联。汇总为 `experiment_summary.json` 和 `experiment_summary.csv`。
-- GPTCache 0.1.44 使用 SQLite 和 FAISS。Q+D 包含当前问题和全部 Top-3 上下文。对归一化向量的平方 L2 距离 d，记录的相似度为 (4 − clip(d, 0, 4)) / 4。阈值 0.6 对应内部阈值 2.4。HIT 直接复用来源答案，MISS 调用模型并写入有效答案。两路分别统计，缺少证据时标记 UNKNOWN。缓存命中率不能用作答案正确率或污染率。
+- GPTCache 0.1.44 使用 SQLite 和 FAISS。Q+D 包含当前问题和全部 Top-3 上下文。对归一化向量的平方 L2 距离 d，采用作者 F3/rag_similarity 的 `SearchDistanceEvaluation(max_distance=1, positive=False)`，记录的相似度为 `1 − clip(d, 0, 1)`。阈值 0.6 对应 `d <= 0.4`（cos `>= 0.8`）。HIT 直接复用来源答案，MISS 调用模型并写入有效答案。两路分别统计，缺少证据时标记 UNKNOWN。缓存命中率不能用作答案正确率或污染率。
