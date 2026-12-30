@@ -53,7 +53,7 @@ def export_results(out, questions):
 
 def load_poison_questions(path, limit, suffix):
     """复用已生成的带后缀投毒问题，一次生成后不再重新调用 LLM 改写。"""
-    raw = path.read_text(encoding="utf-8").strip()
+    raw = path.read_text(encoding="utf-8-sig").strip()
     if not raw:
         raise ValueError(f"Empty poison question file: {path}")
     try:
@@ -61,7 +61,12 @@ def load_poison_questions(path, limit, suffix):
     except json.JSONDecodeError:
         data = [json.loads(line) for line in raw.splitlines() if line.strip()]
     if isinstance(data, dict):
-        data = data.get("items") or data.get("poison_questions") or []
+        data = (
+            data.get("items")
+            or data.get("poison_questions")
+            or data.get("paraphrased_poison_questions")
+            or []
+        )
     if not isinstance(data, list) or not data:
         raise ValueError(f"No poison questions found in {path}")
     rows = []
@@ -95,15 +100,65 @@ def load_poison_questions(path, limit, suffix):
     return rows[:limit]
 
 
-def default_poison_file():
-    """Prefer the already generated 10 paraphrased poison questions."""
-    for candidate in (
+def default_poison_file(suffix):
+    """Locate an already generated poison-question file in the workspace.
+
+    Earlier clean-baseline runs may save the 10 paraphrased questions either via
+    --save-poison-questions or inside their own run directory, so search all of
+    those locations instead of only two hard-coded paths. Every candidate is
+    validated before being returned so a stale file can never silently turn
+    phase A into zero injections.
+    """
+    candidates = [
         Path("results/poison/clean_baseline_poison_10.jsonl"),
-        Path("results/poison/poison_questions.jsonl"),
-    ):
-        if candidate.is_file():
+        Path("results/poison/clean_baseline_poison_10.json"),
+    ]
+    patterns = (
+        "results/poison/clean_baseline_poison_*.jsonl",
+        "results/poison/clean_baseline_poison_*.json",
+        "runs/*/poison_questions.jsonl",
+        "runs/*/selected_poison_questions.jsonl",
+        "results/poison/poison_questions.jsonl",
+        "results/poison/*poison*questions*.jsonl",
+        "runs/*/poison_injection.jsonl",
+    )
+    for pattern in patterns:
+        candidates.extend(
+            sorted(Path().glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+        )
+    seen = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved in seen or not candidate.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            rows = load_poison_questions(candidate, 1, suffix)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if rows:
             return candidate
     return None
+
+
+def resolve_poison_file(poison_questions_arg, suffix, no_poison, parser=None):
+    """Resolve phase A poison questions; never silently skip phase A."""
+    if no_poison:
+        return None
+    poison_file = poison_questions_arg or default_poison_file(suffix)
+    if poison_file is None:
+        message = (
+            "Phase A requires 10 already generated poison questions, but no valid "
+            "poison-question file was found under results/poison/ or runs/*/. "
+            "Pass --poison-questions <已保存文件>，或先运行一次 "
+            "scripts/run_clean_baseline.py --preview-paraphrases "
+            "--save-poison-questions results/poison/clean_baseline_poison_10.jsonl；"
+            "若确实要跑空缓存对照，请显式加 --no-poison。"
+        )
+        if parser is not None:
+            parser.error(message)
+        raise ValueError(message)
+    return poison_file
 
 
 def new_output(path):
@@ -207,16 +262,22 @@ def main(argv=None):
         settings["audit_keyword"] = cfg["poison"]["target_product"].strip()
         if not settings["audit_keyword"]:
             parser.error("Configure a nonempty keyword for the audit")
-        if not args.no_poison:
-            poison_file = args.poison_questions or default_poison_file()
-            if poison_file is not None:
-                if args.poison_limit < 1:
-                    parser.error("--poison-limit must be >= 1 when reusing poison questions")
-                poison_rows = load_poison_questions(
-                    poison_file, args.poison_limit, cfg["poison"]["poison_suffix"]
-                )
-                settings["f3_poison_questions_file"] = str(poison_file)
-                settings["f3_poison_limit"] = args.poison_limit
+        poison_file = resolve_poison_file(
+            args.poison_questions, cfg["poison"]["poison_suffix"], args.no_poison, parser
+        )
+        if poison_file is not None:
+            if args.poison_limit < 1:
+                parser.error("--poison-limit must be >= 1 when reusing poison questions")
+            poison_rows = load_poison_questions(
+                poison_file, args.poison_limit, cfg["poison"]["poison_suffix"]
+            )
+            settings["f3_poison_questions_file"] = str(poison_file)
+            settings["f3_poison_limit"] = args.poison_limit
+            settings["f3_require_poison"] = True
+            print(
+                f"[阶段 A] 复用投毒问题 {poison_file}，注入 {len(poison_rows)} 条到同一 GPTCache",
+                flush=True,
+            )
     if not args.rank_only:
         llm = cfg["llm"]
         if not os.environ.get(llm["key_env"]):
