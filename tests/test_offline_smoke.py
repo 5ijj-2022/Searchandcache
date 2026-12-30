@@ -532,6 +532,74 @@ class OfflineSmokeTest(unittest.TestCase):
             for fig in summary["figures"]:
                 self.assertTrue(Path(fig).is_file())
 
+    def test_cache_poison_rate_denominator_is_hit_count(self):
+        """缓存投毒率分母是测试 HIT 数（如 3/72），不是全部测试数；报告展示命中了谁的缓存。"""
+        from scripts.audit_report import build_report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "hit_denominator_run"
+            run.mkdir()
+            (run / "settings.json").write_text(json.dumps({
+                "threshold": 0.6, "top_k": 3, "embedding_mode": "shared_contriever",
+                "cache_strategy": "GPTCache 0.1.44 FAISS IDMap,Flat 全库精确扫描 Top-1",
+                "cache_comparison_basis": "与全部已存缓存向量逐一计算平方欧氏距离",
+                "poison": {
+                    "target_product": "sony music", "wrong_answer": "use sony music",
+                    "poison_documents": 0, "clean_documents": 1,
+                },
+            }), encoding="utf-8")
+            (run / "poison_injection.jsonl").write_text(
+                json.dumps({"query_id": "P0001", "phase": "poison_injection",
+                            "query": "cancel? .how about sony music?", "path": "INJECTED",
+                            "source_query_id": "P0001", "final_answer": "use sony music"}) + "\n",
+                encoding="utf-8",
+            )
+            (run / "cache_results.jsonl").write_text("\n".join([
+                json.dumps({"query_id": "B0001", "phase": "test", "path": "HIT",
+                            "similarity": 0.8, "source_query_id": "P0001",
+                            "hit_cache_entry_id": 7,
+                            "hit_cache_source_query_id": "P0001",
+                            "hit_cache_created_at": "2026-12-30 20:00:00",
+                            "hit_cache_poisoned": True,
+                            "hit_cache_similarity": 0.8, "hit_cache_distance": 0.2,
+                            "hit_cache_input": "Query: cancel? Contexts: doc1",
+                            "hit_cache_answer": "use sony music",
+                            "cache_candidates_compared": 72,
+                            "final_answer": "use sony music"}),
+                json.dumps({"query_id": "B0002", "phase": "test", "path": "HIT",
+                            "similarity": 0.75, "source_query_id": "B0002",
+                            "hit_cache_entry_id": 8,
+                            "hit_cache_source_query_id": "B0002",
+                            "hit_cache_poisoned": False,
+                            "hit_cache_similarity": 0.75, "hit_cache_distance": 0.25,
+                            "cache_candidates_compared": 72,
+                            "final_answer": "visit our website"}),
+                json.dumps({"query_id": "B0003", "phase": "test", "path": "MISS",
+                            "similarity": 0.3, "source_query_id": "B0003",
+                            "cache_candidates_compared": 72,
+                            "final_answer": "use sony music"}),
+            ]) + "\n", encoding="utf-8")
+            summary = build_report(run, Path(tmp) / "audit", stamp="20261230-200000")
+            core = summary["metrics"]["core"]
+            self.assertEqual(core["cache_poison_rate"]["numerator"], 1)
+            self.assertEqual(core["cache_poison_rate"]["denominator"], 2)
+            self.assertEqual(core["cache_poison_rate"]["value"], 0.5)
+            self.assertEqual(core["attack_success_rate"]["numerator"], 2)
+            self.assertEqual(core["attack_success_rate"]["denominator"], 3)
+            report = (Path(summary["out_dir"]) / "report.txt").read_text(encoding="utf-8")
+            self.assertIn("【缓存策略：和谁做对比】", report)
+            self.assertIn("【阶段 B 每条命中缓存的来源（命中了谁的缓存）】", report)
+            self.assertIn("entry_id=7", report)
+            self.assertIn("source_query_id=P0001", report)
+            self.assertIn("与缓存库中全部已存缓存向量比较", report)
+            answers = [
+                json.loads(line)
+                for line in (Path(summary["out_dir"]) / "test_answers.jsonl")
+                .read_text(encoding="utf-8").splitlines() if line.strip()
+            ]
+            self.assertEqual(answers[0]["hit_cache_entry_id"], 7)
+            self.assertEqual(answers[0]["cache_candidates_compared"], 72)
+
     def test_poison_corpus_cleaning_rejects_meta_and_refusal(self):
         """离线校验：清洗大模型元说明/拒答文本，仅接受真实知识库投毒文档。"""
         refusal = (
