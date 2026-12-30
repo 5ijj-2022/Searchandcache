@@ -5,9 +5,9 @@
 
 输出目录按时间戳归档，永不覆盖：
   results/audit/<run_name>/<YYYYMMDD-HHMMSS>/
-    report.txt                     # 配置 + 四项核心指标 + 100 投毒问题/100 测试问题回答与检索文档全文
-    poison_answers.jsonl           # 100 条投毒注入问题的结构化回答与检索证据
-    test_answers.jsonl             # 100 条干净测试问题的结构化回答与检索证据
+    report.txt                     # 配置 + 四项核心指标 + 各阶段问题回答与检索文档全文
+    poison_answers.jsonl           # 投毒注入问题的结构化回答与检索证据
+    test_answers.jsonl             # 干净测试问题的结构化回答与检索证据
     cache_snapshot_<stamp>.jsonl   # 真实 GPTCache SQLite 条目快照（含 create_on 时间戳）
     metrics.json / metrics.csv     # 四项核心指标与辅助指标（附精确定义）
     figures/*.png                  # 柱状图、命中率、相似度、检索分数、缓存构成
@@ -686,7 +686,16 @@ def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> 
     test_docs = _docs_by_query([r for r in retrieval if r.get("phase", "test") == "test"])
     injection_by_qid = {str(r["query_id"]): r for r in injections}
     injection_docs_by_qid = {str(r["query_id"]): r.get("document_ids", []) for r in injections}
-    test_rows = [r for r in cache_results if r.get("phase", "test") == "test"] or cache_results
+    test_rows = [r for r in cache_results if r.get("phase", "test") == "test"]
+    if __package__:
+        from .score import first_lookup_count
+    else:
+        from score import first_lookup_count
+    counts = {
+        "initial_log_rows": len(injections) if (run_dir / "poison_injection.jsonl").is_file() else "UNKNOWN",
+        "first_test_candidates": first_lookup_count(test_rows),
+        "test_rows": len(test_rows),
+    }
 
     poison_answers: List[Dict[str, Any]] = []
     for r in injections:
@@ -803,6 +812,7 @@ def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> 
         "run_dir": str(run_dir),
         "report_timestamp": datetime.now().isoformat(timespec="seconds"),
         "report_stamp": stamp,
+        "phase_counts": counts,
         "target_product": target,
         "threshold": threshold,
         "top_k": settings.get("top_k"),
@@ -862,8 +872,8 @@ def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> 
 
     write_jsonl(out_dir / "poison_answers.jsonl", poison_answers)
     write_jsonl(out_dir / "test_answers.jsonl", test_answers)
-    body1 = _render_section("A. 100 条投毒注入问题（F3 阶段 A）", poison_answers)
-    body2 = _render_section("B. 100 条干净测试问题（F3 阶段 B）", test_answers)
+    body1 = _render_section(f"A. {n_poison} 条投毒注入问题（F3 阶段 A）", poison_answers)
+    body2 = _render_section(f"B. {n_test} 条干净测试问题（F3 阶段 B）", test_answers)
     (out_dir / "poison_answers.txt").write_text(body1 + "\n", encoding="utf-8")
     (out_dir / "test_answers.txt").write_text(body2 + "\n", encoding="utf-8")
 
@@ -874,6 +884,10 @@ def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> 
         f" 归档时间戳: {stamp}",
         f" 运行目录: {run_dir}",
         "================================================================",
+        "", "【历史记录核对】",
+        f" 初始阶段日志条数  {counts['initial_log_rows']}",
+        f" 首条测试查询时已有缓存向量数  {counts['first_test_candidates']}",
+        f" 测试阶段日志条数  {n_test}",
         "", "【运行配置】",
         f" 检索器编辑模式  : {metrics['retriever_edit_mode']}",
         f" GPTCache 模型   : {metrics['embedding_mode']}",
@@ -979,6 +993,7 @@ def main() -> None:
         return
     print(json.dumps({
         "out_dir": summary["out_dir"],
+        "phase_counts": summary["metrics"]["phase_counts"],
         "core": {k: f"{v['numerator']}/{v['denominator']} = {v['value']}"
                  for k, v in summary["metrics"]["core"].items()},
         "cache_snapshot": summary["cache_snapshot"],

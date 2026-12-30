@@ -115,6 +115,12 @@ def score_cache(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     return out
 
 
+def first_lookup_count(rows):
+    """Read the first test lookup only. Missing evidence is not a cold start."""
+    count = rows[0].get("cache_candidates_compared") if rows else None
+    return count if type(count) is int and count >= 0 else "UNKNOWN"
+
+
 def clean_summary(run_dir, settings, retrieval, rows):
     """Summarize only the observed clean run, without a new model or cache lookup."""
     if not rows:
@@ -157,6 +163,7 @@ def clean_summary(run_dir, settings, retrieval, rows):
             for k in ("queries", "rows", "documents_per_query", "rank1_score")
         },
         "cache": cache,
+        "first_test_candidates": first_lookup_count(rows),
         "complete_candidate_logs": complete,
         "saved_candidate_scores": sum(
             len(r.get("cache_top_candidates") or []) for r in rows
@@ -172,6 +179,7 @@ def format_clean_summary(result):
     lines = [
         f"【{result['mode']}】{result['run_dir']}",
         f"测试问题 {n} 条  |  Top-{result['top_k']} 检索记录 {retrieval['rows']} 条  |  缓存阈值 {result['threshold']}",
+        f"首条测试查询时已有缓存向量数  {result['first_test_candidates']}",
         f"缓存命中 HIT   {hit['n']}/{n} ({hit['n'] / n:.2%})",
         f"未命中   MISS  {miss['n']}/{n} ({miss['n'] / n:.2%})",
     ]
@@ -249,7 +257,8 @@ def score(run_dir: Path, top_k: int, out: Path | None = None) -> Dict[str, Any]:
             "poison": settings.get("poison"),
         },
         "retrieval": score_retrieval(retrieval, top_k),
-        "cache": score_cache(test_rows or cache_rows),
+        "cache": score_cache(test_rows),
+        "first_test_candidates": first_lookup_count(test_rows),
         "attack": {
             "injected_pairs": len(injections),
             "test_queries": len(test_rows),

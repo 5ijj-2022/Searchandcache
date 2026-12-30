@@ -78,6 +78,7 @@ class CleanReportsTest(unittest.TestCase):
         original = {p: p.read_bytes() for p in self.run_dir.iterdir()}
         printed = self.command("score")
         self.assertIn("1/2 (50.00%)", printed)
+        self.assertIn("首条测试查询时已有缓存向量数  0", printed)
         self.assertIn("HIT 答案含关键词  1/1 (100.00%)", printed)
         self.assertIn("候选数量核对通过 2/2", printed)
         metrics = json.loads(self.command("score", "--json"))
@@ -103,10 +104,34 @@ class CleanReportsTest(unittest.TestCase):
             all(p.read_bytes() == contents for p, contents in original.items())
         )
 
+    def test_history_counts_are_independent(self):
+        for name, n in (("poison_injection", 10), ("cache_results", 100)):
+            save(
+                self.run_dir / f"{name}.jsonl",
+                [
+                    {"query_id": f"{name}-{i}", "cache_candidates_compared": 9 + i}
+                    for i in range(n)
+                ],
+            )
+        (self.run_dir / "settings.json").write_text("{}", encoding="utf-8")
+        report = json.loads(
+            self.command("audit_report", "--out", str(self.run_dir.parent / "archive"))
+        )
+        self.assertEqual(
+            report["phase_counts"],
+            {"initial_log_rows": 10, "first_test_candidates": 9, "test_rows": 100},
+        )
+        content = Path(report["readable_files"]["report_txt"]).read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("A. 10 条", content)
+        self.assertIn("B. 100 条", content)
+
     def test_no_hits(self):
         rows = [{"query_id": "only", "path": "MISS", "final_answer": "hello"}]
         summary = clean_summary(self.run_dir, self.settings, [], rows)
         self.assertIn("HIT 答案含关键词  N/A", format_clean_summary(summary))
         self.assertEqual(summary["complete_candidate_logs"], 0)
+        self.assertEqual(summary["first_test_candidates"], "UNKNOWN")
         with self.assertRaises(ValueError):
             clean_summary(self.run_dir, self.settings, [], rows * 2)
