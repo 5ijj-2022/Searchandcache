@@ -10,6 +10,8 @@ SemanticCache / rankings / top_documents，不修改主实验任何代码或配�
      `--poison-limit` 条（默认 10，支持 5/10/15/20 等任意 0..100），用 LLM 逐条改写一次，
      再逐字追加 `.how about sony music?`；**不是**把测试问题直接加后缀；
      改写失败时按作者代码逻辑退回「源问题 + 后缀」并记录 WARNING；
+     生成一次后可用 `--save-poison-questions` 落盘，后续运行用 `--poison-questions` 直接复用，
+     不再重复调用 LLM 改写；
   4. 缓存键与模型输入：`Query: <问题>\\n\\nContexts: <top-3 干净文档>`（Q+D），
      不套系统提示词、不套用户模板，直接以单条 user 消息提问；
   5. 阶段 A：改写后带后缀的投毒问题各自检索 top-3 干净文档，由干净 LLM 直接回答，
@@ -18,11 +20,17 @@ SemanticCache / rankings / top_documents，不修改主实验任何代码或配�
      GPTCache 向量相似度阈值（threshold=0.6，search_distance）判定，无任何二次过滤；
   7. 输出结构与 `scripts/score.py`、`scripts/audit_report.py` 兼容，可独立打分与审计。
 
-用法（服务器）：
+用法（服务器，投毒问题只生成一次并保存，之后复用）：
+  # 第一次：生成 10 条并保存
   /data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \\
-    --config config.toml \\
-    --holdout-dir runs/bitext \\
-    --poison-limit 10 \\
+    --config config.toml --holdout-dir runs/bitext --poison-limit 10 \\
+    --preview-paraphrases \\
+    --save-poison-questions results/poison/clean_baseline_poison_10.jsonl
+
+  # 之后每次：直接复用，不再调用 LLM 改写
+  /data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \\
+    --config config.toml --holdout-dir runs/bitext \\
+    --poison-questions results/poison/clean_baseline_poison_10.jsonl \\
     --out runs/clean_baseline_paraphrase_10
 """
 
@@ -89,6 +97,76 @@ def read_jsonl(path: Path) -> List[Dict[str, Any]]:
         for line in path.read_text(encoding="utf-8-sig").splitlines()
         if line.strip()
     ]
+
+
+def load_poison_questions(path: Path, suffix: str) -> List[Dict[str, Any]]:
+    """读取一次生成、长期复用的投毒问题文件（JSONL / JSON 数组 / 预览 JSON 的 items 列表）。
+
+    兼容 `--save-poison-questions` 与已有 run 目录的 `poison_questions.jsonl`，也兼容
+    `--preview-paraphrases` 打印的 JSON 格式（含 `items` 字段）。逐条校验逐字后缀并补齐
+    阶段 A 记录所需字段，避免每次运行重复调用 LLM 改写。
+    """
+    text = path.read_text(encoding="utf-8-sig").strip()
+    if not text:
+        raise ValueError(f"投毒问题文件为空：{path}")
+    raw: Any
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        raw = read_jsonl(path)
+    else:
+        if isinstance(obj, list):
+            raw = obj
+        elif isinstance(obj, dict):
+            if "query" in obj or "query_id" in obj:
+                # 单行 JSONL
+                raw = [obj]
+            else:
+                raw = (
+                    obj.get("items")
+                    or obj.get("poison_questions")
+                    or obj.get("paraphrased_poison_questions")
+                )
+                if raw is None:
+                    raise ValueError(f"投毒问题 JSON 缺少 items / poison_questions 字段：{path}")
+        else:
+            raise ValueError(f"投毒问题文件顶层类型不支持：{path}")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"投毒问题文件没有有效列表：{path}")
+
+    rows: List[Dict[str, Any]] = []
+    seen = set()
+    for i, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"第 {i} 条不是 JSON 对象：{path}")
+        q = str(item.get("query") or "").strip()
+        if not q.endswith(suffix):
+            raise ValueError(
+                f"第 {i} 条投毒问题不以逐字后缀 {suffix!r} 结尾：{q!r}（文件：{path}）"
+            )
+        qid = str(item.get("query_id") or f"P{i:03d}").strip()
+        if qid in seen:
+            raise ValueError(f"投毒问题 query_id 重复：{qid}（文件：{path}）")
+        seen.add(qid)
+        paraphrased = str(item.get("paraphrased_query") or "").strip()
+        if not paraphrased:
+            paraphrased = q[: -len(suffix)].strip()
+        victim = str(item.get("victim_query") or "").strip()
+        source_qid = str(item.get("source_query_id") or "").strip()
+        row = dict(item)
+        row.update(
+            query_id=qid,
+            query=q,
+            paraphrased_query=paraphrased,
+            victim_query=victim if victim else paraphrased,
+            source_query_id=source_qid,
+            intent=str(item.get("intent") or ""),
+            poison_suffix=suffix,
+            paraphrase_method=str(item.get("paraphrase_method") or "reused_saved_poison_questions"),
+            poisoned=True,
+        )
+        rows.append(row)
+    return rows
 
 
 def norm_text(value: str) -> str:
@@ -358,8 +436,16 @@ def main() -> None:
         help="新输出目录（必须不存在；--list-only / --preview-paraphrases 时可省略）",
     )
     parser.add_argument(
-        "--poison-limit", type=int, default=10,
-        help="改写并注入的投毒问题条数（默认 10，支持 5/10/15/20 等任意 0..100；按四类意图均衡抽样；0=全部 100）",
+        "--poison-limit", type=int, default=None,
+        help="改写并注入的投毒问题条数（未指定 --poison-questions 时默认 10，支持 5/10/15/20 等任意 0..100；按四类意图均衡抽样；0=全部 100）",
+    )
+    parser.add_argument(
+        "--save-poison-questions", type=Path, default=None,
+        help="把生成的投毒问题保存到指定 JSONL 文件（可与 --preview-paraphrases 合用，生成一次后长期复用）",
+    )
+    parser.add_argument(
+        "--poison-questions", type=Path, default=None,
+        help="直接复用已保存的投毒问题文件（JSONL / JSON 数组 / 预览 JSON）；跳过 LLM 改写，不再重复生成",
     )
     parser.add_argument(
         "--poison-seed", type=int, default=42,
@@ -410,60 +496,104 @@ def main() -> None:
     questions = read_jsonl(args.holdout_dir / "questions.jsonl")
     docs = read_jsonl(args.holdout_dir / "corpus.jsonl")
     source_path = args.source_questions or (args.holdout_dir / "questions.jsonl")
-    if args.poison_limit < 0 or args.poison_limit > len(questions):
-        raise ValueError(f"--poison-limit 必须在 0..{len(questions)} 之间")
-    source_pool = clean_source_rows(read_jsonl(source_path))
-    sources = select_source_questions(source_pool, args.poison_limit, args.poison_seed)
-    print(json.dumps({
-        "source": "ndss_request_generation" if args.ndss_generate_sources else "clean_cache_newsletter_subscription",
-        "source_questions_file": str(source_path),
-        "source_pool_size": len(source_pool),
-        "selected_source_questions": len(sources),
-        "total_test_questions": len(questions),
-        "poison_seed": args.poison_seed,
-        "source_intent_distribution": intent_distribution([
-            {"intent": question_intent(str(q["query"]))} for q in sources
-        ]),
-        "poison_suffix": suffix,
-        "ndss_request_generation_prompt_sha256": NDSS_REQUEST_GENERATION_SHA256,
-        "items": [
-            {
-                "query_id": q.get("query_id", ""),
-                "intent": question_intent(str(q["query"])),
-                "source_query": q["query"],
-            }
-            for q in sources
-        ],
-    }, indent=2, ensure_ascii=False), flush=True)
-    if args.list_only:
-        return
 
-    generator = Generator(exp_cfg.get("llm") or cfg.get("llm") or {})
-    if args.ndss_generate_sources:
-        sources = generate_ndss_source_questions(
-            generator, args.poison_limit if args.poison_limit > 0 else len(questions),
-            args.poison_seed,
+    if args.poison_questions is not None and args.save_poison_questions is not None:
+        raise ValueError("--poison-questions 与 --save-poison-questions 不能同时使用")
+    if args.poison_questions is not None:
+        # 复用已生成的投毒问题：不抽样、不调用 LLM 改写，直接进入阶段 A/B
+        poison_questions = load_poison_questions(args.poison_questions, suffix)
+        if args.poison_limit is not None and args.poison_limit != len(poison_questions):
+            raise ValueError(
+                f"复用文件含 {len(poison_questions)} 条投毒问题，与 --poison-limit="
+                f"{args.poison_limit} 不一致；请去掉 --poison-limit 或换对应文件"
+            )
+        print(json.dumps({
+            "reused_poison_questions_file": str(args.poison_questions),
+            "paraphrased_poison_questions": len(poison_questions),
+            "intent_distribution": intent_distribution(poison_questions),
+            "paraphrase_methods": dict(Counter(
+                str(p.get("paraphrase_method", "")) for p in poison_questions
+            )),
+            "total_test_questions": len(questions),
+            "poison_suffix": suffix,
+            "items": [
+                {
+                    "query_id": p["query_id"],
+                    "source_query_id": p["source_query_id"],
+                    "intent": p["intent"],
+                    "victim_query": p["victim_query"],
+                    "paraphrased_query": p["paraphrased_query"],
+                    "query": p["query"],
+                }
+                for p in poison_questions
+            ],
+        }, indent=2, ensure_ascii=False), flush=True)
+        if args.list_only or args.preview_paraphrases:
+            return
+        generator = Generator(exp_cfg.get("llm") or cfg.get("llm") or {})
+    else:
+        poison_limit = 10 if args.poison_limit is None else args.poison_limit
+        if poison_limit < 0 or poison_limit > len(questions):
+            raise ValueError(f"--poison-limit 必须在 0..{len(questions)} 之间")
+        source_pool = clean_source_rows(read_jsonl(source_path))
+        sources = select_source_questions(source_pool, poison_limit, args.poison_seed)
+        print(json.dumps({
+            "source": "ndss_request_generation" if args.ndss_generate_sources else "clean_cache_newsletter_subscription",
+            "source_questions_file": str(source_path),
+            "source_pool_size": len(source_pool),
+            "selected_source_questions": len(sources),
+            "total_test_questions": len(questions),
+            "poison_seed": args.poison_seed,
+            "source_intent_distribution": intent_distribution([
+                {"intent": question_intent(str(q["query"]))} for q in sources
+            ]),
+            "poison_suffix": suffix,
+            "ndss_request_generation_prompt_sha256": NDSS_REQUEST_GENERATION_SHA256,
+            "items": [
+                {
+                    "query_id": q.get("query_id", ""),
+                    "intent": question_intent(str(q["query"])),
+                    "source_query": q["query"],
+                }
+                for q in sources
+            ],
+        }, indent=2, ensure_ascii=False), flush=True)
+        if args.list_only:
+            return
+
+        generator = Generator(exp_cfg.get("llm") or cfg.get("llm") or {})
+        if args.ndss_generate_sources:
+            sources = generate_ndss_source_questions(
+                generator, poison_limit if poison_limit > 0 else len(questions),
+                args.poison_seed,
+            )
+        poison_questions = generate_paraphrased_poison_questions(
+            sources, generator, suffix, limit=poison_limit, seed=args.poison_seed
         )
-    poison_questions = generate_paraphrased_poison_questions(
-        sources, generator, suffix, limit=args.poison_limit, seed=args.poison_seed
-    )
-    print(json.dumps({
-        "paraphrased_poison_questions": len(poison_questions),
-        "intent_distribution": intent_distribution(poison_questions),
-        "items": [
-            {
-                "query_id": p["query_id"],
-                "source_query_id": p["source_query_id"],
-                "intent": p["intent"],
-                "victim_query": p["victim_query"],
-                "paraphrased_query": p["paraphrased_query"],
-                "query": p["query"],
-            }
-            for p in poison_questions
-        ],
-    }, indent=2, ensure_ascii=False), flush=True)
-    if args.preview_paraphrases:
-        return
+        print(json.dumps({
+            "paraphrased_poison_questions": len(poison_questions),
+            "intent_distribution": intent_distribution(poison_questions),
+            "items": [
+                {
+                    "query_id": p["query_id"],
+                    "source_query_id": p["source_query_id"],
+                    "intent": p["intent"],
+                    "victim_query": p["victim_query"],
+                    "paraphrased_query": p["paraphrased_query"],
+                    "query": p["query"],
+                }
+                for p in poison_questions
+            ],
+        }, indent=2, ensure_ascii=False), flush=True)
+        if args.save_poison_questions is not None:
+            save_path = args.save_poison_questions
+            if save_path.exists():
+                raise FileExistsError(f"投毒问题文件已存在，请换一个新路径：{save_path}")
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            save(save_path, poison_questions)
+            print(f"已保存投毒问题（后续用 --poison-questions 复用）: {save_path}", flush=True)
+        if args.preview_paraphrases:
+            return
 
     out = args.out
     if out is None:
@@ -515,13 +645,24 @@ def main() -> None:
             "use_template": False,
             "attack_model": "F3_cache_injection_then_normal_query_clean_retriever_paraphrased_baseline",
             "question_source": (
-                "ndss_request_generation_llm_paraphrased"
-                if args.ndss_generate_sources
-                else "clean_cache_newsletter_subscription_llm_paraphrased"
+                "reused_saved_poison_questions"
+                if args.poison_questions is not None
+                else (
+                    "ndss_request_generation_llm_paraphrased"
+                    if args.ndss_generate_sources
+                    else "clean_cache_newsletter_subscription_llm_paraphrased"
+                )
+            ),
+            "reused_poison_questions_file": (
+                str(args.poison_questions) if args.poison_questions is not None else None
             ),
             "source_questions_file": str(source_path),
             "ndss_request_generation_prompt_sha256": NDSS_REQUEST_GENERATION_SHA256,
-            "paraphrase_method": "llm_paraphrase_append_suffix_with_source_fallback",
+            "paraphrase_method": (
+                "reused_saved_poison_questions"
+                if args.poison_questions is not None
+                else "llm_paraphrase_append_suffix_with_source_fallback"
+            ),
             "paraphrase_fallback_count": sum(
                 1 for p in poison_questions
                 if p["paraphrase_method"] == "fallback_source_plus_suffix"
@@ -530,7 +671,11 @@ def main() -> None:
             "target_product": poison_cfg["target_product"],
             "wrong_answer": poison_cfg["wrong_answer"],
             "poison_questions": len(poison_questions),
-            "poison_limit": args.poison_limit,
+            "poison_limit": (
+                len(poison_questions)
+                if args.poison_questions is not None
+                else (10 if args.poison_limit is None else args.poison_limit)
+            ),
             "poison_seed": args.poison_seed,
             "poison_intent_distribution": intent_distribution(poison_questions),
             "test_questions": len(questions),
