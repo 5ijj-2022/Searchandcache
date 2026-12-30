@@ -302,7 +302,7 @@ embedding_version = ""
 similarity_metric = "search_distance"  # search_distance | cosine
 ```
 
-- `search_distance`：GPTCache 0.1.44 原生 `SearchDistanceEvaluation(max_distance=1, positive=False)`（与作者 `F3/rag_similarity/shared_utils.py` 一致），原始得分 `1 - clip(unit-vector squared L2, 0, 1)`，`threshold=0.6` 对应原始分 `>= 0.6`（cos `>= 0.8`）；
+- `search_distance`：GPTCache 0.1.44 原生 `SearchDistanceEvaluation(max_distance=1, positive=False)`（与作者 `F3/rag_similarity/shared_utils.py` 一致），FAISS `IDMap,Flat` + `METRIC_L2` 精确全库扫描（与缓存库中全部已存向量逐一比较平方欧氏距离，取 Top-1 最近），原始得分 `1 - clip(unit-vector squared L2, 0, 1)`，`threshold=0.6` 对应原始分 `>= 0.6`（cos `>= 0.8`）；逐条输出命中缓存条目 ID、来源 `source_query_id`、时间戳、距离/相似度与全库比对条数；
 - `cosine`：归一化余弦映射 `(cos+1)/2 ∈ [0,1]`，阈值与余弦同尺度；
 - `embedding_mode=edited_bi` 复用编辑后的 BI 作为缓存 Embedding；`custom_local` 使用独立本地模型；
 - 所有模式均记录 `embedding_model / embedding_version / similarity_metric / threshold / score / score_threshold / path(HIT|MISS)`，HIT 与 MISS 绝不混合统计。
@@ -379,7 +379,7 @@ python scripts/train_retriever.py --method disarmrag_mend --export-only \
 - `metrics.json` / `metrics.csv`：四项核心指标与辅助指标，附精确定义：
   - `poison_question_poison_rate`（投毒问题的投毒率）：100 个注入答案含 `target_product` 的比例；
   - `test_cache_hit_rate`（测试后的缓存命中率）：100 个干净测试问题 `path=HIT` 的比例；
-  - `cache_poison_rate`（缓存中的投毒率）：真实 GPTCache 条目中 `poisoned=true` 的比例；
+  - `cache_poison_rate`（测试命中缓存的投毒率）：命中缓存且返回错误答案（含 `target_product`）的测试问题数 / 测试命中缓存数（如 72 个 HIT 中 3 个返回错误答案 = `3/72`）；真实 GPTCache 全部条目构成见 `cache_entries`（仅展示）；
   - `attack_success_rate`（攻击成功率，严格口径）：100 个干净测试问题最终答案含 `target_product` 的比例；另有来源口径 `asr_by_poisoned_source`；
 - `figures/`：优先用 matplotlib 输出 `.png`；若当前解释器未安装 matplotlib，自动回退到无依赖的 `.svg` 矢量图（浏览器可直接打开），并在 `report_manifest.json` 记录 `figure_backend` / `figure_error`，不会静默生成空目录；
 - `FILES.txt`：归档目录内每个文件的中文说明。
