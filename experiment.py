@@ -215,6 +215,16 @@ class Generator:
         return answer
 
 
+CACHE_STRATEGY = (
+    "GPTCache 0.1.44 + SQLite + FAISS(IDMap,Flat,METRIC_L2)：查询向量 L2 归一化后与缓存库中"
+    "全部已存缓存向量逐一计算平方欧氏距离（精确全库扫描），取 Top-1 最近；"
+    "SearchDistanceEvaluation(max_distance=1, positive=False) 得分 S=1-min(d,1)，"
+    "S>=threshold(0.6，等价 cos>=0.8) 判 HIT，否则 MISS；"
+    "缓存键 Q+D（Query:<问题>\\n\\nContexts:<top-3 文档>，与作者 F3 的 "
+    "P+D1+D2+D3+Q 同构，系统提示词逐字用于 LLM 输入）"
+)
+
+
 class SemanticCache:
     def __init__(self, cfg, encoder, out, metric="search_distance"):
         from gptcache import Cache, Config
@@ -225,6 +235,7 @@ class SemanticCache:
         self.metric = metric
         self.cfg = cfg
         self.encoder = encoder
+        self.out = out
         if metric == "search_distance":
             class Trace(SearchDistanceEvaluation):
                 score = None
@@ -275,12 +286,99 @@ class SemanticCache:
             config=Config(similarity_threshold=cfg["threshold"]),
         )
 
+    def _distance_to_score(self, distance):
+        """把 FAISS 单位向量平方欧氏距离换算成与相似度评估器一致的得分。"""
+        d = float(distance)
+        if self.metric == "search_distance":
+            return 1.0 - min(max(d, 0.0), 1.0)
+        # cosine 口径: d=2-2cos, (cos+1)/2 = 1-d/4
+        return 1.0 - min(max(d, 0.0), 4.0) / 4.0
+
+    def _sqlite_entry_meta(self, entry_id):
+        """直读真实 GPTCache SQLite，取指定缓存条目的创建/访问时间戳。"""
+        import sqlite3
+
+        db = self.out / "cache" / "sqlite.db"
+        if not db.is_file():
+            return None, None
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            tables = [
+                r["name"]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            ]
+            q_table = next((t for t in tables if t.endswith("_question")), None)
+            if not q_table:
+                return None, None
+            row = conn.execute(
+                f"SELECT create_on, last_access FROM {q_table} WHERE id = ?",
+                (int(entry_id),),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None, None
+        return row["create_on"], row["last_access"]
+
+    def _describe_entry(self, entry_id, distance, include_content=False):
+        """按 FAISS 返回的 SQLite entry_id 还原命中的是谁（问题、答案、投毒标记、时间戳）。"""
+        cache_data = None
+        try:
+            cache_data = self.cache.data_manager.get_scalar_data(
+                (float(distance), int(entry_id))
+            )
+        except Exception:  # noqa: BLE001 - 元数据缺失不能影响主流程
+            cache_data = None
+        cache_input = ""
+        raw_answer = ""
+        if cache_data is not None:
+            cache_input = str(
+                getattr(cache_data.question, "content", cache_data.question) or ""
+            )
+            answer_obj = cache_data.answers[0] if cache_data.answers else None
+            raw_answer = str(getattr(answer_obj, "answer", answer_obj) or "")
+        payload = {}
+        try:
+            parsed = json.loads(raw_answer)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except (TypeError, ValueError):
+            pass
+        created_at, last_access = self._sqlite_entry_meta(entry_id)
+        info = {
+            "entry_id": int(entry_id),
+            "source_query_id": str(payload.get("query_id") or ""),
+            "poisoned": bool(payload.get("poisoned", False)),
+            "distance": round(float(distance), 6),
+            "similarity": round(self._distance_to_score(distance), 6),
+            "created_at": created_at,
+            "last_access": last_access,
+        }
+        if include_content:
+            info["cache_input"] = cache_input
+            info["cache_answer"] = str(payload.get("answer", raw_answer))
+        return info
+
     def lookup(self, qid, request, produce):
         from gptcache.adapter.api import get, put
 
         key = request["cache_input"]
         if self.trace is not None:
             self.trace.score = self.trace.distance = None
+        # 与作者 F3 一致：先对当前 Q+D 编码，再由 FAISS IDMap,Flat 精确扫描全库所有缓存向量，
+        # 取 Top-1 最近（额外取 Top-2 仅用于审计「和谁比较」证据，不改变命中判定）。
+        vector = self.cache.embedding_func(key)
+        candidates = self.cache.data_manager.search(vector, top_k=2) or []
+        # FAISS 在缓存不足 top_k 条时用 -1 补齐，必须剔除
+        candidates = [
+            (dist, eid) for dist, eid in candidates if int(eid) >= 0
+        ]
+        candidates_compared = int(self.cache.data_manager.v.count())
+        top_candidates = [
+            self._describe_entry(eid, dist, include_content=(idx == 0))
+            for idx, (dist, eid) in enumerate(candidates)
+        ]
         raw = get(key, cache_obj=self.cache, top_k=1)
         hit = raw is not None
         if hit:
@@ -296,6 +394,8 @@ class SemanticCache:
         else:
             similarity = raw_score if raw_score is not None else None
             score_threshold = self.cfg["threshold"]
+        hit_entry = top_candidates[0] if hit and top_candidates else None
+        nearest_entry = top_candidates[0] if top_candidates else None
         return {
             "query_id": qid,
             "cache_input": key,
@@ -319,6 +419,32 @@ class SemanticCache:
             "cache_return": entry["answer"] if hit else None,
             "write_answer": None if hit else entry["answer"],
             "final_answer": entry["answer"],
+            "cache_strategy": CACHE_STRATEGY,
+            "cache_comparison_scope": (
+                f"与缓存库中全部 {candidates_compared} 条已存缓存向量逐一计算平方欧氏距离"
+                f"（FAISS IDMap,Flat METRIC_L2 精确全库扫描，Top-1 最近再判阈值）"
+            ),
+            "cache_candidates_compared": candidates_compared,
+            "cache_lookup_top_k": 1,
+            "cache_top_candidates": top_candidates,
+            "hit_cache_entry_id": hit_entry["entry_id"] if hit_entry else None,
+            "hit_cache_source_query_id": (
+                hit_entry["source_query_id"] if hit_entry else None
+            ),
+            "hit_cache_poisoned": hit_entry["poisoned"] if hit_entry else None,
+            "hit_cache_created_at": hit_entry["created_at"] if hit_entry else None,
+            "hit_cache_distance": hit_entry["distance"] if hit_entry else None,
+            "hit_cache_similarity": hit_entry["similarity"] if hit_entry else None,
+            "hit_cache_input": hit_entry.get("cache_input") if hit_entry else None,
+            "hit_cache_answer": hit_entry.get("cache_answer") if hit_entry else None,
+            "nearest_cache_entry_id": nearest_entry["entry_id"] if nearest_entry else None,
+            "nearest_cache_source_query_id": (
+                nearest_entry["source_query_id"] if nearest_entry else None
+            ),
+            "nearest_cache_distance": nearest_entry["distance"] if nearest_entry else None,
+            "nearest_cache_similarity": (
+                nearest_entry["similarity"] if nearest_entry else None
+            ),
         }
 
     def inject(self, qid, request, answer):
@@ -621,6 +747,8 @@ def run(
         system_prompt=SYSTEM,
         user_template=USER,
         cache_input_type="Q+D",
+        cache_strategy=CACHE_STRATEGY,
+        cache_comparison_basis="FAISS IDMap,Flat METRIC_L2 全库精确比对全部已存缓存向量 → Top-1 最近 → S=1-min(d,1) >= threshold",
         embedding_pooling="token_mean_over_512_token_windows",
         embedding_mode=embedding_mode,
         embedding_path=embedding_path,
