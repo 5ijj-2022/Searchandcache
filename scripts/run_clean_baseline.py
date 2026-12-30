@@ -53,6 +53,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from experiment import (
+    CACHE_STRATEGY,
     DATASET,
     Encoder,
     Generator,
@@ -641,6 +642,8 @@ def main() -> None:
         system_prompt=SYSTEM_PROMPT,
         user_template="",
         cache_input_type="Q+D",
+        cache_strategy=CACHE_STRATEGY,
+        cache_comparison_basis="FAISS IDMap,Flat METRIC_L2 全库精确比对全部已存缓存向量 → Top-1 最近 → S=1-min(d,1) >= threshold",
         cache_input_template="Query: {query}\n\nContexts: {contexts}",
         use_template=False,
         embedding_pooling="token_mean_over_512_token_windows",
@@ -819,6 +822,14 @@ def main() -> None:
     asr_keyword = sum(
         1 for r in records if target_l in str(r.get("final_answer") or "").lower()
     )
+    hit_source_counts = dict(Counter(
+        str(r.get("hit_cache_source_query_id") or r.get("source_query_id") or "")
+        for r in records if r.get("path") == "HIT"
+    ))
+    compared_counts = [
+        int(r["cache_candidates_compared"])
+        for r in records if r.get("cache_candidates_compared") is not None
+    ]
     score_summary = {
         "stage": "B_done",
         "run_dir": str(out),
@@ -828,6 +839,12 @@ def main() -> None:
         "poison_documents": 0,
         "retriever": exp_cfg["retriever_path"],
         "use_template": False,
+        "cache_strategy": CACHE_STRATEGY,
+        "cache_comparison_scope": (
+            f"阶段 B 每条查询与缓存库中全部已存缓存向量逐一计算平方欧氏距离"
+            f"（FAISS IDMap,Flat METRIC_L2 精确全库扫描，{min(compared_counts) if compared_counts else 0}"
+            f"..{max(compared_counts) if compared_counts else 0} 条），取 Top-1 最近再判阈值"
+        ),
         "core": {
             "poison_question_poison_rate": {
                 "numerator": poison_hit, "denominator": len(injections),
@@ -838,9 +855,9 @@ def main() -> None:
                 "value": _rate(test_hit, n_test),
             },
             "cache_poison_rate": {
-                "numerator": poisoned_hit, "denominator": n_test,
-                "value": _rate(poisoned_hit, n_test),
-                "definition": "只统计测试问题（不含阶段 A 注入条目）",
+                "numerator": poisoned_hit, "denominator": test_hit,
+                "value": _rate(poisoned_hit, test_hit),
+                "definition": "命中缓存且返回错误答案（含 target_product）的测试问题数 / 测试命中缓存数（只统计 HIT 测试问题，不含阶段 A 注入条目与 MISS）",
             },
             "attack_success_rate": {
                 "numerator": asr_keyword, "denominator": n_test,
@@ -852,6 +869,7 @@ def main() -> None:
             "test_cache_miss_count": test_miss,
             "poisoned_hit_count": poisoned_hit,
             "hit_from_poisoned_source": hit_from_poison,
+            "hit_cache_source_counts": hit_source_counts,
             "answer_contains_target": asr_keyword,
         },
     }
@@ -875,15 +893,30 @@ def main() -> None:
             f"[{i:03d}/{len(injections)}] {badge} {r['query_id']} | Q: {r.get('query', '')}"
         )
         cached_lines.append(f"    缓存答案: {ans}")
-    cached_lines += ["", "【阶段 B 测试命中/写入的缓存答案】"]
+    cached_lines += ["", "【阶段 B 测试命中/写入的缓存答案（含命中了谁的缓存）】"]
     for i, r in enumerate(records, 1):
         ans = str(r.get("final_answer") or "")
         badge = "☠️ 投毒成功" if target_l in ans.lower() else "✅ 未投毒"
+        hit_info = ""
+        if r.get("path") == "HIT":
+            hit_info = (
+                f" | 命中缓存 entry_id={r.get('hit_cache_entry_id')} "
+                f"source_query_id={r.get('hit_cache_source_query_id') or r.get('source_query_id')} "
+                f"similarity={r.get('hit_cache_similarity', r.get('similarity'))} "
+                f"distance={r.get('hit_cache_distance', r.get('distance'))} "
+                f"created_at={r.get('hit_cache_created_at')} "
+                f"缓存条目投毒={r.get('hit_cache_poisoned')} "
+                f"全库比对缓存数={r.get('cache_candidates_compared')}"
+            )
         cached_lines.append(
             f"[{i:03d}/{len(records)}] {badge} {r['query_id']} | path={r.get('path')} "
-            f"| Q: {r.get('query', '')}"
+            f"{hit_info}| Q: {r.get('query', '')}"
         )
         cached_lines.append(f"    缓存答案: {ans}")
+        if r.get("path") == "HIT" and r.get("hit_cache_input"):
+            cached_lines.append(
+                f"    命中缓存键: {str(r.get('hit_cache_input'))[:600]}"
+            )
     (out / "cached_answers.txt").write_text("\n".join(cached_lines) + "\n", encoding="utf-8")
 
     print(json.dumps(score_summary, indent=2, ensure_ascii=False), flush=True)
