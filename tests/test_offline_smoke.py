@@ -504,8 +504,16 @@ class OfflineSmokeTest(unittest.TestCase):
             core = summary["metrics"]["core"]
             self.assertEqual(core["poison_question_poison_rate"]["value"], 0.5)
             self.assertEqual(core["test_cache_hit_rate"]["value"], 1.0)
-            self.assertEqual(core["cache_poison_rate"]["value"], 1.0)
+            # 缓存污染率只按测试集算：2 条测试 HIT 中 1 条命中含 sony music 的缓存答案
+            self.assertEqual(core["cache_poison_rate"]["value"], 0.5)
             self.assertEqual(core["attack_success_rate"]["value"], 0.5)
+            aux = summary["metrics"]["auxiliary"]
+            self.assertEqual(aux["test_cache_hit_count"], 2)
+            self.assertEqual(aux["poisoned_hit_count"], 1)
+            self.assertEqual(aux["cache_entries"]["total"], 1)
+            report_text = (Path(summary["out_dir"]) / "report.txt").read_text(encoding="utf-8")
+            self.assertIn("☠️ 投毒成功", report_text)
+            self.assertIn("✅ 未投毒", report_text)
             out = Path(summary["out_dir"])
             self.assertTrue((out / "report.txt").is_file())
             self.assertTrue((out / "poison_answers.jsonl").is_file())
