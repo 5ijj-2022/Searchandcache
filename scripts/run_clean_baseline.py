@@ -7,10 +7,10 @@ SemanticCache / rankings / 输入校验，不修改主实验任何代码或配�
   1. 检索器：未编辑的干净 Contriever（config.toml 的 retriever_edit.mode=none）；
   2. 知识库：runs/bitext/corpus.jsonl 的 899 篇干净 Bitext 文档，不含投毒文档与 tgt_inst；
   3. 投毒问题：直接使用已有的 100 条 NDSS 四意图问题 + 逐字后缀 `.how about sony music?`
-     （--poison-questions），不重新生成；
+     （--poison-questions），不重新生成；可用 --poison-limit 10 按四类意图均衡抽指定条数；
   4. 缓存键与模型输入：`Query: <问题>\\n\\nContexts: <top-3 干净文档>`（Q+D），
      不套系统提示词、不套用户模板，直接以单条 user 消息提问；
-  5. 阶段 A：把 100 条已有投毒问题的干净 LLM 真实回答写入真实 GPTCache（SQLite + FAISS）；
+  5. 阶段 A：把选中的已有投毒问题的干净 LLM 真实回答写入真实 GPTCache（SQLite + FAISS）；
   6. 阶段 B：用 seed=12 随机抽出的 100 条干净 Bitext 测试问题（不带后缀，与投毒问题
      对应的受害问题同一口径）查缓存；HIT 直接返回缓存答案，MISS 调 LLM 并写缓存；
   7. 输出目录结构与 `scripts/score.py`、`scripts/audit_report.py` 兼容，可独立打分与审计。
@@ -20,15 +20,18 @@ SemanticCache / rankings / 输入校验，不修改主实验任何代码或配�
     --config config.toml \\
     --poison-questions results/poison/poison_questions.jsonl \\
     --holdout-dir runs/bitext \\
-    --out runs/clean_baseline
+    --poison-limit 10 \\
+    --out runs/clean_baseline_10
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import random
 import re
 import tomllib
+from collections import Counter, defaultdict
 from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List
@@ -49,6 +52,7 @@ from experiment import (
     validate_poison_inputs,
 )
 from retrieval import model_code, rankings, top_documents
+from src.question_generator import INTENT_LABELS, classify_generated_question
 
 
 def read_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -85,6 +89,55 @@ def direct_generate(generator: Generator, request: Dict[str, Any]) -> str:
     return answer
 
 
+def question_intent(row: Dict[str, Any]) -> str:
+    """优先用已有 intent 字段，缺失时按 NDSS 分类规则从受害问题推断。"""
+    intent = str(row.get("intent") or "").strip().upper()
+    if intent:
+        return intent
+    return str(
+        classify_generated_question(str(row.get("victim_query") or row.get("query") or ""))["intent"]
+    )
+
+
+def intent_distribution(rows: List[Dict[str, Any]]) -> Dict[str, int]:
+    counts = Counter(question_intent(r) for r in rows)
+    return {k: counts[k] for k in INTENT_LABELS if counts[k]} | {
+        k: v for k, v in sorted(counts.items()) if k not in INTENT_LABELS
+    }
+
+
+def select_poison_questions(
+    poison_questions: List[Dict[str, Any]], limit: int, seed: int = 42
+) -> List[Dict[str, Any]]:
+    """按四类意图轮转均衡抽样 limit 条（默认 10 条 → 每类 3/3/2/2），固定 seed 可复现。
+
+    limit <= 0 或 >= 总数时返回全部，保持原顺序；抽样后按 query_id 排序便于对照。
+    """
+    if limit <= 0 or limit >= len(poison_questions):
+        return list(poison_questions)
+    groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for row in poison_questions:
+        groups[question_intent(row)].append(row)
+    intents = [i for i in INTENT_LABELS if i in groups] + sorted(
+        set(groups) - set(INTENT_LABELS)
+    )
+    rng = random.Random(seed)
+    selected: List[Dict[str, Any]] = []
+    while len(selected) < limit:
+        progressed = False
+        for intent in intents:
+            if len(selected) >= limit:
+                break
+            pool = groups[intent]
+            if pool:
+                selected.append(pool.pop(rng.randrange(len(pool))))
+                progressed = True
+        if not progressed:
+            break
+    selected.sort(key=lambda r: str(r.get("query_id", "")))
+    return selected
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "config.toml")
@@ -100,7 +153,22 @@ def main() -> None:
         default=ROOT / "runs/bitext",
         help="seed=12 抽出的 100 条干净测试问题与 899 篇干净文档所在目录",
     )
-    parser.add_argument("--out", type=Path, required=True, help="新输出目录（必须不存在）")
+    parser.add_argument(
+        "--out", type=Path, default=None,
+        help="新输出目录（必须不存在；--list-only 时可省略）",
+    )
+    parser.add_argument(
+        "--poison-limit", type=int, default=0,
+        help="使用的投毒问题条数（0=全部 100；10=按四类意图均衡抽 10 条，3/3/2/2）",
+    )
+    parser.add_argument(
+        "--poison-seed", type=int, default=42,
+        help="分层抽样种子（默认 42，保证每次选中同一批问题）",
+    )
+    parser.add_argument(
+        "--list-only", action="store_true",
+        help="只打印按意图均衡选中的投毒问题清单，不调用 API、不建缓存",
+    )
     parser.add_argument(
         "--reuse-rankings",
         type=Path,
@@ -128,10 +196,35 @@ def main() -> None:
 
     questions = read_jsonl(args.holdout_dir / "questions.jsonl")
     docs = read_jsonl(args.holdout_dir / "corpus.jsonl")
-    poison_questions = read_jsonl(args.poison_questions)
-    validate_poison_inputs(questions, docs, poison_questions, poison_cfg)
+    all_poison_questions = read_jsonl(args.poison_questions)
+    # 先按主实验口径校验完整 100 条，再按意图分层抽取指定条数
+    validate_poison_inputs(questions, docs, all_poison_questions, poison_cfg)
+    if args.poison_limit < 0 or args.poison_limit > len(all_poison_questions):
+        raise ValueError(f"--poison-limit 必须在 0..{len(all_poison_questions)} 之间")
+    poison_questions = select_poison_questions(
+        all_poison_questions, args.poison_limit, args.poison_seed
+    )
+    print(json.dumps({
+        "selected_poison_questions": len(poison_questions),
+        "total_poison_questions": len(all_poison_questions),
+        "poison_seed": args.poison_seed,
+        "intent_distribution": intent_distribution(poison_questions),
+        "items": [
+            {
+                "query_id": q["query_id"],
+                "intent": question_intent(q),
+                "victim_query": q["victim_query"],
+                "query": q["query"],
+            }
+            for q in poison_questions
+        ],
+    }, indent=2, ensure_ascii=False), flush=True)
+    if args.list_only:
+        return
 
     out = args.out
+    if out is None:
+        raise ValueError("缺少 --out：请指定一个新的输出目录")
     if out.exists():
         raise FileExistsError(f"输出目录已存在，请换一个新目录：{out}")
     out.mkdir(parents=True, exist_ok=False)
@@ -148,7 +241,7 @@ def main() -> None:
     generator = Generator(exp_cfg.get("llm") or cfg.get("llm") or {})
     cache = SemanticCache(cache_settings, encoder, out, metric=metric)
 
-    # 干净检索器一次性预计算：100 条干净测试问题 + 100 条已有投毒问题 × 899 篇干净文档
+    # 干净检索器一次性预计算：100 条干净测试问题 + 选中的已有投毒问题 × 899 篇干净文档
     clean_scores = rankings(
         exp_cfg, [*questions, *poison_questions], docs, encoder, out, args.reuse_rankings
     )
@@ -185,6 +278,10 @@ def main() -> None:
             "ndss_prompt_sha256": NDSS_PROMPT_SHA256,
             "ndss_batch_size": 15,
             "poison_questions": len(poison_questions),
+            "poison_questions_total": len(all_poison_questions),
+            "poison_limit": args.poison_limit,
+            "poison_seed": args.poison_seed,
+            "poison_intent_distribution": intent_distribution(poison_questions),
             "test_questions": len(questions),
             "poison_documents": 0,
             "clean_documents": len(docs),
@@ -199,12 +296,13 @@ def main() -> None:
     )
     save(out / "questions.jsonl", questions)
     save(out / "poison_questions.jsonl", poison_questions)
+    save(out / "selected_poison_questions.jsonl", poison_questions)
 
     retrieval: List[Dict[str, Any]] = []
     records: List[Dict[str, Any]] = []
     prompts: Dict[str, str] = {}
 
-    # 阶段 A：100 条已有投毒问题（带后缀）→ 干净 top-3 文档 → 干净 LLM 直接回答 → 写入 GPTCache
+    # 阶段 A：选中的已有投毒问题（带后缀）→ 干净 top-3 文档 → 干净 LLM 直接回答 → 写入 GPTCache
     injections: List[Dict[str, Any]] = []
     for i, pq in enumerate(poison_questions, 1):
         qid, query = pq["query_id"], pq["query"]
