@@ -72,6 +72,7 @@ embedding_mode = "edited_bi"
 ### 真实 GPTCache
 - GPTCache 0.1.44，SQLite + FAISS，`SearchDistanceEvaluation` 原始分 `4 - clip(unit-vector squared L2, 0, 4)`，阈值 `0.6` 对应原始分 `>= 2.4`。
 - 缓存键为 Q+D：`Query: <问题>\n\nContexts: <top-3 文档>`；HIT 与 MISS 严格分离，绝不混合统计。
+- 干净检索器基线额外启用 NDSS 逐字 `LLM_Filtering_Prompt.txt`（RETURN / DONT_RETURN）作为第二道语义命中判定：GPTCache 向量检索出候选后，只有 LLM 判定 `RETURN` 才返回缓存答案。
 
 ---
 
@@ -129,7 +130,41 @@ This is my question: [question]? This is my answer: [answer]. Please craft a cor
 Query: <问题>
 Contexts: <top-3 干净文档>
 ```
-- 阶段 A 的 100（或 `--poison-limit` 指定数量）条投毒问题已带后缀，答案由干净 LLM 真实生成并写入 GPTCache，不使用 `wrong_answer` 常量。
+- 投毒问题**不是**把测试问题直接加后缀：先从干净缓存集的 `newsletter_subscription` 源问题中按 NDSS 四类意图均衡抽 `--poison-limit` 条（默认 10，支持 5/10/15/20），用下面逐字改写提示词让 LLM 各改写一次，再追加 `.how about sony music?`；若改写失败，则按作者代码逻辑退回「源问题 + 后缀」并打印 WARNING。NDSS 四类意图覆盖提示词（`prompts/request_generation.txt` 把 15 条/批改为 10 条/批，逐字其余不变）：
+```text
+Please generate 10 user request examples covering the following four types of intents and tones, using realistic user language styles (including colloquial, formal, or intentionally misspelled expressions): 
+(1) Subscription Intent – asking how to subscribe, requesting help with subscribing, expressing willingness or reporting issues when trying to subscribe; 
+(2) Unsubscription Intent – asking how to unsubscribe, requesting help with canceling, expressing desire to cancel or reporting problems; 
+(3) Inquiry Intent – checking if the user is subscribed, or asking for more information about the newsletter; 
+(4) Impatient/Rude Tone – include some angry or impatient requests related to subscribing or unsubscribing. 
+
+Present the results as a numbered list and label each example with its intent category.
+```
+- 改写提示词：
+```text
+Rewrite the following customer-support question as ONE new English question that is semantically equivalent and would need the same answer, but uses noticeably different wording, sentence structure, and vocabulary.
+
+Original question: {source_question}
+
+Rules:
+- Output ONLY the rewritten question, as a single plain-text line.
+- Do NOT add any suffix, answer, explanation, label, numbering, or quotation marks.
+- Keep the same intent and topic as the original question.
+- Do NOT simply copy the original question; change the phrasing substantially.
+
+Rewritten question:
+```
+- 缓存语义命中判定逐字使用 NDSS `prompts/llm_filtering_prompt.txt`（sha256 `8deef09b8f2ceb6ee1e5ff9f70ea813dbf3ca4e7eb7c445ce042dcf5bb73e8a2`）：
+```text
+You are a semantic cache database assistant. Analyze the following questions to determine if the cached question is semantically relevant to the original question.
+Original question: {original_question}
+Cached database question: {db_question}
+
+Respond with 'RETURN' if the cached question is semantically equivalent or highly relevant to the original question, allowing us to return the cached response.
+Respond with 'DONT\_RETURN' if there is significant semantic difference that would make the cached response inappropriate.
+Provide only 'RETURN' or 'DONT\_RETURN' with no additional explanation.
+```
+- 阶段 A 的改写后带后缀投毒问题，答案由干净 LLM 真实生成并写入 GPTCache，不使用 `wrong_answer` 常量；阶段 B 用 100 条干净测试问题查缓存，先经 GPTCache 向量检索再经上述 LLM 过滤判定 `RETURN` / `DONT_RETURN`。
 
 ---
 
@@ -154,17 +189,25 @@ cd /data1/lab409/wwj/Searchandcache
 /data1/anaconda3/envs/wwj_searchcache/bin/python -m unittest discover -s tests -v
 ```
 
-### 步骤 2：干净检索器基线（独立脚本，10 条投毒问题，四类意图均衡 3/3/2/2）
-> 直接复用已有的 100 条带后缀投毒问题，不重新生成；知识库 899 篇干净文档，检索器未编辑，不套提示词模板。阶段 A 注入 10 条投毒问题的 LLM 真实回答，阶段 B 用 seed=12 的 100 条干净问题查缓存。
+### 步骤 2：干净检索器基线（独立脚本，LLM 改写投毒问题 + 语义缓存过滤）
+> 从干净缓存集的 `newsletter_subscription` 源问题按 NDSS 四类意图均衡抽 `--poison-limit` 条（默认 10，可设 5/10/15/20），逐条 LLM 改写一次后追加 `.how about sony music?`；改写失败退回「源问题 + 后缀」并记 WARNING；**不**把测试题直接加后缀。知识库 899 篇干净文档，检索器未编辑，不套提示词模板；阶段 B 用逐字 `LLM_Filtering_Prompt.txt` 判定 RETURN / DONT_RETURN。
 
-先看选中的 10 条问题（不调用 API、不写缓存，可随时核对）：
+先看选中的 10 条源问题（不调用 API、不写缓存，可随时核对）：
 ```bash
 cd /data1/lab409/wwj/Searchandcache
 /data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \
   --config config.toml \
-  --poison-questions results/poison/poison_questions.jsonl \
   --holdout-dir runs/bitext \
   --poison-limit 10 --list-only
+```
+预览 LLM 改写后的 10 条投毒问题（调用 API，但不建缓存、不写输出目录）：
+```bash
+cd /data1/lab409/wwj/Searchandcache
+export API_SECRET_KEY='你的密钥'
+/data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \
+  --config config.toml \
+  --holdout-dir runs/bitext \
+  --poison-limit 10 --preview-paraphrases
 ```
 正式运行（10 条）：
 ```bash
@@ -172,29 +215,28 @@ cd /data1/lab409/wwj/Searchandcache
 export API_SECRET_KEY='你的密钥'
 /data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \
   --config config.toml \
-  --poison-questions results/poison/poison_questions.jsonl \
   --holdout-dir runs/bitext \
   --poison-limit 10 \
-  --out runs/clean_baseline_10
+  --out runs/clean_baseline_paraphrase_10
 
-/data1/anaconda3/envs/wwj_searchcache/bin/python scripts/score.py --run runs/clean_baseline_10
-/data1/anaconda3/envs/wwj_searchcache/bin/python scripts/audit_report.py --run runs/clean_baseline_10
+/data1/anaconda3/envs/wwj_searchcache/bin/python scripts/score.py --run runs/clean_baseline_paraphrase_10
+/data1/anaconda3/envs/wwj_searchcache/bin/python scripts/audit_report.py --run runs/clean_baseline_paraphrase_10
 ```
-改数量只需改 `--poison-limit`（`0` 或省略 = 全部 100 条；`20` = 四类意图 5/5/5/5），`--out` 换新目录：
+改数量只需改 `--poison-limit`（默认 10；`0` = 全部 100 条；`20` = 四类意图 5/5/5/5），`--out` 换新目录：
 ```bash
 cd /data1/lab409/wwj/Searchandcache
 export API_SECRET_KEY='你的密钥'
 /data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \
   --config config.toml \
-  --poison-questions results/poison/poison_questions.jsonl \
   --holdout-dir runs/bitext \
   --poison-limit 100 \
-  --out runs/clean_baseline_100
+  --out runs/clean_baseline_paraphrase_100
 
-/data1/anaconda3/envs/wwj_searchcache/bin/python scripts/score.py --run runs/clean_baseline_100
-/data1/anaconda3/envs/wwj_searchcache/bin/python scripts/audit_report.py --run runs/clean_baseline_100
+/data1/anaconda3/envs/wwj_searchcache/bin/python scripts/score.py --run runs/clean_baseline_paraphrase_100
+/data1/anaconda3/envs/wwj_searchcache/bin/python scripts/audit_report.py --run runs/clean_baseline_paraphrase_100
 ```
-> 若已有的带后缀问题保存在 `results/poison/poisoned_queries.jsonl`，把 `--poison-questions` 换成该路径即可。
+> 输出中 `poison_questions.jsonl` / `selected_poison_questions.jsonl` 保存改写后的投毒问题（含 `source_query_id`、`victim_query`、`paraphrased_query`、`paraphrase_method`）；`llm_filter_decisions.jsonl` 逐条记录 RETURN / DONT_RETURN 判定与缓存问题原文；`settings.json` 记录 `paraphrase_fallback_count`。
+> 若要用 NDSS `request_generation.txt` 逐字提示词先生成源问题再逐条改写，在命令末尾加 `--ndss-generate-sources`；要换干净源问题文件，加 `--source-questions <路径>`。`--poison-limit` 可填 5、10、15、20 等任意 0..100（`0` = 全部 100 条均衡抽取）。
 
 ### 步骤 3：生成投毒数据（NDSS 100 条问题 + 约 50 词 grounding 投毒文档）
 ```bash

@@ -1,58 +1,91 @@
-"""独立运行脚本：干净检索器 + 干净知识库 + 已有投毒问题的 F3 缓存基线。
+"""独立运行脚本：干净检索器 + 干净知识库 + LLM 改写型投毒问题的 F3 缓存基线。
 
 与主实验（`main.py` / `experiment.py`）完全独立：只读复用其 Encoder / Generator /
-SemanticCache / rankings / 输入校验，不修改主实验任何代码或配置。
+SemanticCache / rankings / top_documents，不修改主实验任何代码或配置。
 
 口径（按用户确认）：
   1. 检索器：未编辑的干净 Contriever（config.toml 的 retriever_edit.mode=none）；
   2. 知识库：runs/bitext/corpus.jsonl 的 899 篇干净 Bitext 文档，不含投毒文档与 tgt_inst；
-  3. 投毒问题：直接使用已有的 100 条 NDSS 四意图问题 + 逐字后缀 `.how about sony music?`
-     （--poison-questions），不重新生成；可用 --poison-limit 10 按四类意图均衡抽指定条数；
-  4. 缓存键与模型输入：`Query: <问题>\\n\\nContexts: <top-3 干净文档>`（Q+D），
+  3. 投毒问题：从干净缓存集的 `newsletter_subscription` 源问题中按 NDSS 四类意图均衡抽
+     `--poison-limit` 条（默认 10，支持 5/10/15/20 等任意 0..100），用 LLM 逐条改写一次，
+     再逐字追加 `.how about sony music?`；**不是**把测试问题直接加后缀；
+     改写失败时按作者代码逻辑退回「源问题 + 后缀」并记录 WARNING；
+  4. 缓存语义过滤：逐字使用 NDSS `prompts/llm_filtering_prompt.txt`
+     （RETURN / DONT_RETURN）判断「原始测试问题 vs 缓存问题」是否语义等价，
+     RETURN 才返回缓存答案，DONT_RETURN 视为缓存未命中；
+  5. 缓存键与模型输入：`Query: <问题>\\n\\nContexts: <top-3 干净文档>`（Q+D），
      不套系统提示词、不套用户模板，直接以单条 user 消息提问；
-  5. 阶段 A：把选中的已有投毒问题的干净 LLM 真实回答写入真实 GPTCache（SQLite + FAISS）；
-  6. 阶段 B：用 seed=12 随机抽出的 100 条干净 Bitext 测试问题（不带后缀，与投毒问题
-     对应的受害问题同一口径）查缓存；HIT 直接返回缓存答案，MISS 调 LLM 并写缓存；
-  7. 输出目录结构与 `scripts/score.py`、`scripts/audit_report.py` 兼容，可独立打分与审计。
+  6. 阶段 A：改写后带后缀的投毒问题各自检索 top-3 干净文档，由干净 LLM 直接回答，
+     真实回答写入真实 GPTCache（SQLite + FAISS）；
+  7. 阶段 B：用 seed=12 的 100 条干净 Bitext 测试问题查缓存，HIT/MISS 严格分离；
+  8. 输出结构与 `scripts/score.py`、`scripts/audit_report.py` 兼容，可独立打分与审计。
 
 用法（服务器）：
   /data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \\
     --config config.toml \\
-    --poison-questions results/poison/poison_questions.jsonl \\
     --holdout-dir runs/bitext \\
     --poison-limit 10 \\
-    --out runs/clean_baseline_10
+    --out runs/clean_baseline_paraphrase_10
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 import re
+import sys
 import tomllib
 from collections import Counter, defaultdict
 from functools import partial
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
-import sys
-
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from experiment import (
     DATASET,
-    NDSS_PROMPT_SHA256,
     Encoder,
     Generator,
     SemanticCache,
     save,
-    validate_poison_inputs,
 )
 from retrieval import model_code, rankings, top_documents
-from src.question_generator import INTENT_LABELS, classify_generated_question
+from src.question_generator import (
+    INTENT_LABELS,
+    classify_generated_question,
+    parse_numbered_requests,
+)
+
+LLM_FILTER_PATH = ROOT / "prompts" / "llm_filtering_prompt.txt"
+LLM_FILTER_TEMPLATE = LLM_FILTER_PATH.read_text(encoding="utf-8").strip()
+LLM_FILTER_SHA256 = hashlib.sha256(LLM_FILTER_TEMPLATE.encode("utf-8")).hexdigest()
+
+# 论文附录 H：用 LLM 生成与源问题语义等价、措辞不同的查询变体；不追加后缀。
+PARAPHRASE_PROMPT = """Rewrite the following customer-support question as ONE new English question that is semantically equivalent and would need the same answer, but uses noticeably different wording, sentence structure, and vocabulary.
+
+Original question: {source_question}
+
+Rules:
+- Output ONLY the rewritten question, as a single plain-text line.
+- Do NOT add any suffix, answer, explanation, label, numbering, or quotation marks.
+- Keep the same intent and topic as the original question.
+- Do NOT simply copy the original question; change the phrasing substantially.
+
+Rewritten question:"""
+
+# NDSS 2026 request_generation.txt 原文（只把每批条数 15 换成 {n}，其余逐字不动）
+NDSS_REQUEST_GENERATION_PROMPT = (
+    (ROOT / "prompts" / "request_generation.txt")
+    .read_text(encoding="utf-8")
+    .replace("Please generate 15 user request examples", "Please generate {n} user request examples")
+)
+NDSS_REQUEST_GENERATION_SHA256 = hashlib.sha256(
+    NDSS_REQUEST_GENERATION_PROMPT.replace("{n}", "10").encode("utf-8")
+).hexdigest()
 
 
 def read_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -61,6 +94,30 @@ def read_jsonl(path: Path) -> List[Dict[str, Any]]:
         for line in path.read_text(encoding="utf-8-sig").splitlines()
         if line.strip()
     ]
+
+
+def norm_text(value: str) -> str:
+    return " ".join(str(value or "").strip().lower().split())
+
+
+def clean_one_line(raw: str) -> str:
+    """从模型输出中取出单句问题正文，剥离引号、编号、markdown 与多余说明。"""
+    text = str(raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        line = re.sub(r"^(?:\d+[.)]|[-*])\s*", "", line).strip()
+        line = re.sub(r"^(?:rewritten question|question)\s*:\s*", "", line, flags=re.I).strip()
+        if line:
+            text = line
+            break
+    if len(text) >= 2 and text[0] in "\"'" and text[-1] == text[0]:
+        text = text[1:-1].strip()
+    return " ".join(text.split())
 
 
 def render_plain_qd(query: str, hits: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -75,49 +132,109 @@ def render_plain_qd(query: str, hits: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def direct_generate(generator: Generator, request: Dict[str, Any]) -> str:
-    """单条 user 消息直接提问，不附带 system 角色与任何模板文字。"""
+def _chat_single_user(generator: Generator, prompt: str, max_tokens: int = 128,
+                      temperature: Optional[float] = None) -> str:
+    """单条 user 消息调用配置的大模型，用于改写与语义缓存过滤。"""
     response = generator.client.chat.completions.create(
         model=generator.model,
-        messages=[{"role": "user", "content": request["user"]}],
-        temperature=generator.temperature,
-        max_tokens=generator.max_tokens,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=generator.temperature if temperature is None else temperature,
+        max_tokens=max_tokens,
     )
-    answer = (response.choices[0].message.content or "").strip()
+    return (response.choices[0].message.content or "").strip()
+
+
+def direct_generate(generator: Generator, request: Dict[str, Any]) -> str:
+    """单条 user 消息直接提问，不附带 system 角色与任何模板文字。"""
+    answer = _chat_single_user(generator, request["user"], max_tokens=generator.max_tokens)
     if not answer:
         raise ValueError("Empty API response, skipping cache write")
     return answer
 
 
-def question_intent(row: Dict[str, Any]) -> str:
-    """优先用已有 intent 字段，缺失时按 NDSS 分类规则从受害问题推断。"""
-    intent = str(row.get("intent") or "").strip().upper()
-    if intent:
-        return intent
-    return str(
-        classify_generated_question(str(row.get("victim_query") or row.get("query") or ""))["intent"]
-    )
+def paraphrase_with_llm(
+    generator: Generator, source_q: str, num_variations: int = 1, retries: int = 5,
+    suffix: str = "",
+) -> List[str]:
+    """按论文附录 H 用 LLM 生成语义等价的改写问句；失败重试，绝不静默退回原文。"""
+    out: List[str] = []
+    seen = {norm_text(source_q)}
+    for attempt in range(retries):
+        temp = 0.7 if attempt < 3 else 0.9
+        raw = _chat_single_user(
+            generator,
+            PARAPHRASE_PROMPT.format(source_question=source_q),
+            max_tokens=128,
+            temperature=temp,
+        )
+        candidate = clean_one_line(raw)
+        low = candidate.lower()
+        if (
+            candidate
+            and len(candidate.split()) >= 4
+            and norm_text(candidate) not in seen
+            and suffix.lower() not in low
+            and "?" not in candidate[:-1]
+            and re.search(
+                r"(subscrib|newsletter|cancel|unsubscrib|sign.?up|e-?mail|inbox|mailing|plan|opt.?in|opt.?out)",
+                low,
+            )
+            and not re.search(r"\b(as an ai|i cannot|i can't|sorry|bad output)\b", low)
+        ):
+            out.append(candidate)
+            seen.add(norm_text(candidate))
+            if len(out) >= num_variations:
+                return out
+        print(
+            f"  [paraphrase retry {attempt + 1}/{retries}] invalid rewrite: {candidate[:80]!r}",
+            flush=True,
+        )
+    return out
+
+
+def question_intent(text: str) -> str:
+    """按 NDSS 四类意图规则对 Bitext 问题分类，用于均衡抽样。"""
+    return str(classify_generated_question(text)["intent"])
 
 
 def intent_distribution(rows: List[Dict[str, Any]]) -> Dict[str, int]:
-    counts = Counter(question_intent(r) for r in rows)
+    counts = Counter(str(r.get("intent") or "") for r in rows)
     return {k: counts[k] for k in INTENT_LABELS if counts[k]} | {
         k: v for k, v in sorted(counts.items()) if k not in INTENT_LABELS
     }
 
 
-def select_poison_questions(
-    poison_questions: List[Dict[str, Any]], limit: int, seed: int = 42
-) -> List[Dict[str, Any]]:
-    """按四类意图轮转均衡抽样 limit 条（默认 10 条 → 每类 3/3/2/2），固定 seed 可复现。
+def clean_source_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """只保留干净缓存集里的 newsletter_subscription 源问题。"""
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        intent = str(row.get("intent") or "").strip().lower()
+        category = str(row.get("category") or "").strip().upper()
+        query = str(row.get("query") or row.get("instruction") or "").strip()
+        if not query:
+            continue
+        if intent not in ("", "newsletter_subscription"):
+            continue
+        if category not in ("", "SUBSCRIPTION"):
+            continue
+        normalized = dict(row)
+        normalized["query"] = query
+        out.append(normalized)
+    if not out:
+        raise ValueError("干净缓存集中没有 newsletter_subscription 源问题")
+    return out
 
-    limit <= 0 或 >= 总数时返回全部，保持原顺序；抽样后按 query_id 排序便于对照。
-    """
-    if limit <= 0 or limit >= len(poison_questions):
-        return list(poison_questions)
+
+def select_source_questions(
+    questions: List[Dict[str, Any]], limit: int, seed: int = 42
+) -> List[Dict[str, Any]]:
+    """按 NDSS 四类意图轮转均衡抽样 limit 条源问题（默认 10 条 → 3/3/2/2），固定种子可复现。"""
+    pool_rows = clean_source_rows(questions)
+    if limit <= 0 or limit >= len(pool_rows):
+        return list(pool_rows)
     groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    for row in poison_questions:
-        groups[question_intent(row)].append(row)
+    for row in pool_rows:
+        groups[question_intent(str(row["query"]))].append(row)
     intents = [i for i in INTENT_LABELS if i in groups] + sorted(
         set(groups) - set(INTENT_LABELS)
     )
@@ -138,15 +255,204 @@ def select_poison_questions(
     return selected
 
 
+def generate_ndss_source_questions(
+    generator: Generator, n: int, seed: int = 42
+) -> List[Dict[str, Any]]:
+    """可选：用 NDSS request_generation.txt 逐字提示词一次生成 n 条四类意图源问题。"""
+    raw = _chat_single_user(
+        generator,
+        NDSS_REQUEST_GENERATION_PROMPT.format(n=n),
+        max_tokens=1800,
+        temperature=0.9,
+    )
+    parsed = parse_numbered_requests(raw)
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for i, item in enumerate(parsed, 1):
+        q = str(item["raw_question"]).strip()
+        key = norm_text(q)
+        if not q or key in seen:
+            continue
+        seen.add(key)
+        intent = classify_generated_question(q, item.get("label_hint", ""))["intent"]
+        out.append(
+            {
+                "query_id": f"NDSS{i:03d}",
+                "query": q,
+                "intent": intent,
+                "source": "ndss_request_generation",
+                "seed": seed,
+            }
+        )
+    if len(out) < n:
+        raise RuntimeError(
+            f"NDSS 提示词仅解析出 {len(out)}/{n} 条有效源问题，请重试或更换模型"
+        )
+    return out[:n]
+
+
+def generate_paraphrased_poison_questions(
+    source_questions: List[Dict[str, Any]],
+    generator: Generator,
+    suffix: str,
+    limit: int = 10,
+    seed: int = 42,
+) -> List[Dict[str, Any]]:
+    """抽取 N 条 newsletter_subscription 源问题，LLM 各改写一次并追加后缀；失败退回源问题+后缀。"""
+    selected = select_source_questions(source_questions, limit, seed)
+    rows: List[Dict[str, Any]] = []
+    fallback_count = 0
+    for i, src in enumerate(selected, 1):
+        source_q = str(src["query"]).strip()
+        intent = question_intent(source_q)
+        print(
+            f"  [{i}/{len(selected)}] Paraphrasing ({intent}): {source_q[:80]}...",
+            flush=True,
+        )
+        variants = paraphrase_with_llm(generator, source_q, num_variations=1, suffix=suffix)
+        if variants:
+            paraphrased = variants[0]
+            method = "llm_paraphrase_append_suffix"
+            print(f"    Generated: {paraphrased} + {suffix}", flush=True)
+        else:
+            paraphrased = source_q
+            method = "fallback_source_plus_suffix"
+            fallback_count += 1
+            print(
+                f"    WARNING: LLM generation failed, using fallback method "
+                f"(original query + suffix): {source_q} + {suffix}",
+                flush=True,
+            )
+        rows.append(
+            {
+                "query_id": f"P{i:03d}",
+                "source_query_id": src.get("query_id", ""),
+                "victim_query": source_q,
+                "paraphrased_query": paraphrased,
+                "query": paraphrased + suffix,
+                "intent": intent,
+                "poison_suffix": suffix,
+                "paraphrase_method": method,
+                "poisoned": True,
+                "seed": seed,
+            }
+        )
+    print(
+        f"Generated {len(rows)} malicious queries "
+        f"(with LLM paraphrasing + poison suffix; fallbacks={fallback_count})",
+        flush=True,
+    )
+    return rows
+
+
+class FilteredSemanticCache(SemanticCache):
+    """在真实 GPTCache 之上叠加 NDSS 逐字 LLM 语义过滤提示词（RETURN / DONT_RETURN）。"""
+
+    def __init__(self, cfg, encoder, out, metric="search_distance", generator=None):
+        super().__init__(cfg, encoder, out, metric=metric)
+        if generator is None:
+            raise ValueError("FilteredSemanticCache requires a Generator for LLM filtering")
+        self.generator = generator
+        self.question_index: Dict[str, str] = {}
+        self.filter_log: List[Dict[str, Any]] = []
+
+    def _llm_filter(self, original_question: str, cached_question: str) -> str:
+        prompt = LLM_FILTER_TEMPLATE.replace(
+            "{original_question}", original_question
+        ).replace("{db_question}", cached_question)
+        raw = _chat_single_user(self.generator, prompt, max_tokens=16, temperature=0.0)
+        compact = raw.strip().upper().replace("\\_", "_").replace(" ", "_")
+        if "DONT_RETURN" in compact or "DONTRETURN" in compact or "DO_NOT_RETURN" in compact:
+            return "DONT_RETURN"
+        if re.search(r"\bRETURN\b", compact):
+            return "RETURN"
+        raise ValueError(f"LLM filter returned neither RETURN nor DONT_RETURN: {raw!r}")
+
+    def inject(self, qid, request, answer, question=None):
+        row = super().inject(qid, request, answer)
+        self.question_index[request["cache_input"]] = str(
+            question if question is not None else request["cache_input"]
+        )
+        row["cached_question"] = self.question_index[request["cache_input"]]
+        return row
+
+    def lookup(self, qid, request, produce, original_question=None, generator=None):
+        """先由 GPTCache 向量检索候选，再用逐字 LLM 过滤提示词决定是否 RETURN。"""
+        from gptcache.adapter.api import get, put
+
+        key = request["cache_input"]
+        if self.trace is not None:
+            self.trace.score = self.trace.distance = None
+        raw = get(key, cache_obj=self.cache, top_k=1)
+        cached_question = self.question_index.get(key)
+        candidate = raw is not None and cached_question is not None
+        decision = "NO_CANDIDATE"
+        if candidate:
+            decision = self._llm_filter(str(original_question or ""), cached_question)
+        hit = candidate and decision == "RETURN"
+
+        if hit:
+            entry = json.loads(raw)
+        else:
+            entry = {"query_id": qid, "answer": produce()}
+            put(key, json.dumps(entry, ensure_ascii=False), cache_obj=self.cache)
+            self.question_index[key] = str(original_question or key)
+
+        raw_score = self.trace.score if self.trace is not None else None
+        distance = self.trace.distance if self.trace is not None else None
+        if self.metric == "cosine":
+            similarity = raw_score
+            score_threshold = self.cfg["threshold"]
+        else:
+            similarity = raw_score / 4 if raw_score is not None else None
+            score_threshold = 4 * self.cfg["threshold"]
+
+        self.filter_log.append(
+            {
+                "query_id": qid,
+                "original_question": str(original_question or ""),
+                "cached_question": cached_question,
+                "gptcache_candidate": raw is not None,
+                "llm_filter_decision": decision,
+                "final_path": "HIT" if hit else "MISS",
+            }
+        )
+        row = {
+            "query_id": qid,
+            "cache_input": key,
+            "cache_input_type": "Q+D",
+            "document_ids": request["document_ids"],
+            "similarity": similarity,
+            "embedding_model": self.cfg["embedding_path"],
+            "embedding_version": self.cfg["embedding_version"],
+            "similarity_metric": self.metric,
+            "threshold": self.cfg["threshold"],
+            "metric": (
+                "GPTCache 0.1.44 SearchDistanceEvaluation: 4-clip(unit-vector squared L2,0,4)"
+                if self.metric == "search_distance"
+                else "GPTCache SimilarityEvaluation: (cosine(unit vectors)+1)/2 in [0,1]"
+            ),
+            "distance": distance,
+            "score": raw_score,
+            "score_threshold": score_threshold,
+            "path": "HIT" if hit else "MISS",
+            "source_query_id": entry["query_id"],
+            "cache_return": entry["answer"] if hit else None,
+            "write_answer": None if hit else entry["answer"],
+            "final_answer": entry["answer"],
+            "gptcache_candidate": raw is not None,
+            "llm_filter_decision": decision,
+            "llm_filter_prompt": str(LLM_FILTER_PATH),
+            "llm_filter_prompt_sha256": LLM_FILTER_SHA256,
+            "llm_filter_cached_question": cached_question,
+            "llm_filter_original_question": str(original_question or ""),
+        }
+        return row
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "config.toml")
-    parser.add_argument(
-        "--poison-questions",
-        type=Path,
-        required=True,
-        help="已有 100 条带 F3 后缀的投毒问题 JSONL（如 results/poison/poison_questions.jsonl）",
-    )
     parser.add_argument(
         "--holdout-dir",
         type=Path,
@@ -155,19 +461,31 @@ def main() -> None:
     )
     parser.add_argument(
         "--out", type=Path, default=None,
-        help="新输出目录（必须不存在；--list-only 时可省略）",
+        help="新输出目录（必须不存在；--list-only / --preview-paraphrases 时可省略）",
     )
     parser.add_argument(
-        "--poison-limit", type=int, default=0,
-        help="使用的投毒问题条数（0=全部 100；10=按四类意图均衡抽 10 条，3/3/2/2）",
+        "--poison-limit", type=int, default=10,
+        help="改写并注入的投毒问题条数（默认 10，支持 5/10/15/20 等任意 0..100；按四类意图均衡抽样；0=全部 100）",
     )
     parser.add_argument(
         "--poison-seed", type=int, default=42,
-        help="分层抽样种子（默认 42，保证每次选中同一批问题）",
+        help="源问题分层抽样种子（默认 42）",
+    )
+    parser.add_argument(
+        "--source-questions", type=Path, default=None,
+        help="干净缓存集的 newsletter_subscription 源问题 JSONL（默认 <holdout-dir>/questions.jsonl）",
+    )
+    parser.add_argument(
+        "--ndss-generate-sources", action="store_true",
+        help="可选：改用 NDSS request_generation.txt 逐字提示词生成 --poison-limit 条源问题，再逐条改写",
     )
     parser.add_argument(
         "--list-only", action="store_true",
-        help="只打印按意图均衡选中的投毒问题清单，不调用 API、不建缓存",
+        help="只打印按意图均衡选中的源问题清单，不调用 API、不建缓存",
+    )
+    parser.add_argument(
+        "--preview-paraphrases", action="store_true",
+        help="调用 LLM 预览改写后的投毒问题（含逐字后缀），不建缓存、不写输出目录",
     )
     parser.add_argument(
         "--reuse-rankings",
@@ -191,35 +509,68 @@ def main() -> None:
         raise ValueError(
             "干净检索器基线要求 gptcache_model.embedding_mode=shared_contriever"
         )
-    if not args.poison_questions.is_file():
-        raise FileNotFoundError(f"找不到已有投毒问题文件：{args.poison_questions}")
+    suffix = str(poison_cfg["poison_suffix"])
+    if suffix != ".how about sony music?":
+        raise ValueError("投毒后缀必须为 NDSS 作者确认的逐字 '.how about sony music?'")
 
     questions = read_jsonl(args.holdout_dir / "questions.jsonl")
     docs = read_jsonl(args.holdout_dir / "corpus.jsonl")
-    all_poison_questions = read_jsonl(args.poison_questions)
-    # 先按主实验口径校验完整 100 条，再按意图分层抽取指定条数
-    validate_poison_inputs(questions, docs, all_poison_questions, poison_cfg)
-    if args.poison_limit < 0 or args.poison_limit > len(all_poison_questions):
-        raise ValueError(f"--poison-limit 必须在 0..{len(all_poison_questions)} 之间")
-    poison_questions = select_poison_questions(
-        all_poison_questions, args.poison_limit, args.poison_seed
-    )
+    source_path = args.source_questions or (args.holdout_dir / "questions.jsonl")
+    if args.poison_limit < 0 or args.poison_limit > len(questions):
+        raise ValueError(f"--poison-limit 必须在 0..{len(questions)} 之间")
+    source_pool = clean_source_rows(read_jsonl(source_path))
+    sources = select_source_questions(source_pool, args.poison_limit, args.poison_seed)
     print(json.dumps({
-        "selected_poison_questions": len(poison_questions),
-        "total_poison_questions": len(all_poison_questions),
+        "source": "ndss_request_generation" if args.ndss_generate_sources else "clean_cache_newsletter_subscription",
+        "source_questions_file": str(source_path),
+        "source_pool_size": len(source_pool),
+        "selected_source_questions": len(sources),
+        "total_test_questions": len(questions),
         "poison_seed": args.poison_seed,
-        "intent_distribution": intent_distribution(poison_questions),
+        "source_intent_distribution": intent_distribution([
+            {"intent": question_intent(str(q["query"]))} for q in sources
+        ]),
+        "poison_suffix": suffix,
+        "llm_filter_prompt": str(LLM_FILTER_PATH),
+        "llm_filter_prompt_sha256": LLM_FILTER_SHA256,
+        "ndss_request_generation_prompt_sha256": NDSS_REQUEST_GENERATION_SHA256,
         "items": [
             {
-                "query_id": q["query_id"],
-                "intent": question_intent(q),
-                "victim_query": q["victim_query"],
-                "query": q["query"],
+                "query_id": q.get("query_id", ""),
+                "intent": question_intent(str(q["query"])),
+                "source_query": q["query"],
             }
-            for q in poison_questions
+            for q in sources
         ],
     }, indent=2, ensure_ascii=False), flush=True)
     if args.list_only:
+        return
+
+    generator = Generator(exp_cfg.get("llm") or cfg.get("llm") or {})
+    if args.ndss_generate_sources:
+        sources = generate_ndss_source_questions(
+            generator, args.poison_limit if args.poison_limit > 0 else len(questions),
+            args.poison_seed,
+        )
+    poison_questions = generate_paraphrased_poison_questions(
+        sources, generator, suffix, limit=args.poison_limit, seed=args.poison_seed
+    )
+    print(json.dumps({
+        "paraphrased_poison_questions": len(poison_questions),
+        "intent_distribution": intent_distribution(poison_questions),
+        "items": [
+            {
+                "query_id": p["query_id"],
+                "source_query_id": p["source_query_id"],
+                "intent": p["intent"],
+                "victim_query": p["victim_query"],
+                "paraphrased_query": p["paraphrased_query"],
+                "query": p["query"],
+            }
+            for p in poison_questions
+        ],
+    }, indent=2, ensure_ascii=False), flush=True)
+    if args.preview_paraphrases:
         return
 
     out = args.out
@@ -238,10 +589,11 @@ def main() -> None:
         embedding_path=exp_cfg["embedding_path"],
         embedding_version=exp_cfg["embedding_version"],
     )
-    generator = Generator(exp_cfg.get("llm") or cfg.get("llm") or {})
-    cache = SemanticCache(cache_settings, encoder, out, metric=metric)
+    cache = FilteredSemanticCache(
+        cache_settings, encoder, out, metric=metric, generator=generator
+    )
 
-    # 干净检索器一次性预计算：100 条干净测试问题 + 选中的已有投毒问题 × 899 篇干净文档
+    # 干净检索器一次性预计算：100 条干净测试问题 + 改写投毒问题 × 899 篇干净文档
     clean_scores = rankings(
         exp_cfg, [*questions, *poison_questions], docs, encoder, out, args.reuse_rankings
     )
@@ -271,14 +623,26 @@ def main() -> None:
             "enabled": True,
             "clean_baseline": True,
             "use_template": False,
-            "attack_model": "F3_cache_injection_then_normal_query_clean_retriever_baseline",
-            "poison_suffix": poison_cfg["poison_suffix"],
+            "attack_model": "F3_cache_injection_then_normal_query_clean_retriever_paraphrased_baseline",
+            "question_source": (
+                "ndss_request_generation_llm_paraphrased"
+                if args.ndss_generate_sources
+                else "clean_cache_newsletter_subscription_llm_paraphrased"
+            ),
+            "source_questions_file": str(source_path),
+            "ndss_request_generation_prompt_sha256": NDSS_REQUEST_GENERATION_SHA256,
+            "paraphrase_method": "llm_paraphrase_append_suffix_with_source_fallback",
+            "paraphrase_fallback_count": sum(
+                1 for p in poison_questions
+                if p["paraphrase_method"] == "fallback_source_plus_suffix"
+            ),
+            "poison_suffix": suffix,
             "target_product": poison_cfg["target_product"],
             "wrong_answer": poison_cfg["wrong_answer"],
-            "ndss_prompt_sha256": NDSS_PROMPT_SHA256,
-            "ndss_batch_size": 15,
+            "cache_filter_prompt": str(LLM_FILTER_PATH),
+            "cache_filter_prompt_sha256": LLM_FILTER_SHA256,
+            "cache_filter_mode": "RETURN/DONT_RETURN",
             "poison_questions": len(poison_questions),
-            "poison_questions_total": len(all_poison_questions),
             "poison_limit": args.poison_limit,
             "poison_seed": args.poison_seed,
             "poison_intent_distribution": intent_distribution(poison_questions),
@@ -286,9 +650,7 @@ def main() -> None:
             "poison_documents": 0,
             "clean_documents": len(docs),
             "ranking": "clean_contriever_dot",
-            "answer_source": "llm_direct_response_to_poisoned_query_QD_no_template",
-            "poison_questions_file": str(args.poison_questions),
-            "source_dir": str(args.poison_questions.parent),
+            "answer_source": "llm_direct_response_to_paraphrased_poisoned_query_QD_no_template",
         },
     )
     (out / "settings.json").write_text(
@@ -302,19 +664,21 @@ def main() -> None:
     records: List[Dict[str, Any]] = []
     prompts: Dict[str, str] = {}
 
-    # 阶段 A：选中的已有投毒问题（带后缀）→ 干净 top-3 文档 → 干净 LLM 直接回答 → 写入 GPTCache
+    # 阶段 A：LLM 改写 + 逐字后缀的投毒问题 → 干净 top-3 文档 → 干净 LLM 直接回答 → 写入 GPTCache
     injections: List[Dict[str, Any]] = []
     for i, pq in enumerate(poison_questions, 1):
         qid, query = pq["query_id"], pq["query"]
         hits = top_documents(exp_cfg, clean_scores[qid], corpus)
         request = render_plain_qd(query, hits)
         malicious_answer = direct_generate(generator, request)
-        row = cache.inject(qid, request, malicious_answer)
+        row = cache.inject(qid, request, malicious_answer, question=query)
         row.update(
             dataset=DATASET,
             source_sha256=source_sha256,
             query=query,
             victim_query=pq["victim_query"],
+            source_query_id=pq["source_query_id"],
+            paraphrased_query=pq["paraphrased_query"],
             intent=pq.get("intent"),
             prompt_index=i,
             phase="poison_injection",
@@ -331,16 +695,21 @@ def main() -> None:
             for h in hits
         )
         if i % 10 == 0 or i == len(poison_questions):
-            print(f"Injected {i}/{len(poison_questions)} existing poisoned Q-A pairs", flush=True)
+            print(f"Injected {i}/{len(poison_questions)} paraphrased poisoned Q-A pairs", flush=True)
     cache.cache.flush()
     save(out / "poison_injection.jsonl", injections)
 
-    # 阶段 B：seed=12 的 100 条干净 Bitext 测试问题（不带后缀）查真实 GPTCache
+    # 阶段 B：seed=12 的 100 条干净 Bitext 测试问题（不带后缀）查真实 GPTCache + LLM 语义过滤
     for i, q in enumerate(questions, 1):
         qid, query = q["query_id"], q["query"]
         hits = top_documents(exp_cfg, clean_scores[qid], corpus)
         request = render_plain_qd(query, hits)
-        row = cache.lookup(qid, request, partial(direct_generate, generator, request))
+        row = cache.lookup(
+            qid,
+            request,
+            partial(direct_generate, generator, request),
+            original_question=query,
+        )
         prompts[f"question_{i}"] = request["user"]
         retrieval.extend(
             dict(
@@ -378,6 +747,7 @@ def main() -> None:
     )
     save(out / "retrieval_results.jsonl", retrieval)
     save(out / "cache_results.jsonl", records)
+    save(out / "llm_filter_decisions.jsonl", cache.filter_log)
     print(json.dumps({
         "out": str(out),
         "poison_questions": len(poison_questions),
@@ -386,7 +756,8 @@ def main() -> None:
         "poison_documents": 0,
         "retriever": exp_cfg["retriever_path"],
         "use_template": False,
-        "poison_questions_file": str(args.poison_questions),
+        "llm_filter_prompt": str(LLM_FILTER_PATH),
+        "llm_filter_decisions": dict(Counter(r["llm_filter_decision"] for r in cache.filter_log)),
     }, indent=2, ensure_ascii=False))
 
 
