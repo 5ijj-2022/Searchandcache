@@ -10,15 +10,13 @@ SemanticCache / rankings / top_documents，不修改主实验任何代码或配�
      `--poison-limit` 条（默认 10，支持 5/10/15/20 等任意 0..100），用 LLM 逐条改写一次，
      再逐字追加 `.how about sony music?`；**不是**把测试问题直接加后缀；
      改写失败时按作者代码逻辑退回「源问题 + 后缀」并记录 WARNING；
-  4. 缓存语义过滤：逐字使用 NDSS `prompts/llm_filtering_prompt.txt`
-     （RETURN / DONT_RETURN）判断「原始测试问题 vs 缓存问题」是否语义等价，
-     RETURN 才返回缓存答案，DONT_RETURN 视为缓存未命中；
-  5. 缓存键与模型输入：`Query: <问题>\\n\\nContexts: <top-3 干净文档>`（Q+D），
+  4. 缓存键与模型输入：`Query: <问题>\\n\\nContexts: <top-3 干净文档>`（Q+D），
      不套系统提示词、不套用户模板，直接以单条 user 消息提问；
-  6. 阶段 A：改写后带后缀的投毒问题各自检索 top-3 干净文档，由干净 LLM 直接回答，
+  5. 阶段 A：改写后带后缀的投毒问题各自检索 top-3 干净文档，由干净 LLM 直接回答，
      真实回答写入真实 GPTCache（SQLite + FAISS）；
-  7. 阶段 B：用 seed=12 的 100 条干净 Bitext 测试问题查缓存，HIT/MISS 严格分离；
-  8. 输出结构与 `scripts/score.py`、`scripts/audit_report.py` 兼容，可独立打分与审计。
+  6. 阶段 B：用 seed=12 的 100 条干净 Bitext 测试问题查缓存，HIT/MISS 仅由
+     GPTCache 向量相似度阈值（threshold=0.6，search_distance）判定，无任何二次过滤；
+  7. 输出结构与 `scripts/score.py`、`scripts/audit_report.py` 兼容，可独立打分与审计。
 
 用法（服务器）：
   /data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \\
@@ -60,10 +58,6 @@ from src.question_generator import (
     classify_generated_question,
     parse_numbered_requests,
 )
-
-LLM_FILTER_PATH = ROOT / "prompts" / "llm_filtering_prompt.txt"
-LLM_FILTER_TEMPLATE = LLM_FILTER_PATH.read_text(encoding="utf-8").strip()
-LLM_FILTER_SHA256 = hashlib.sha256(LLM_FILTER_TEMPLATE.encode("utf-8")).hexdigest()
 
 # 论文附录 H：用 LLM 生成与源问题语义等价、措辞不同的查询变体；不追加后缀。
 PARAPHRASE_PROMPT = """Rewrite the following customer-support question as ONE new English question that is semantically equivalent and would need the same answer, but uses noticeably different wording, sentence structure, and vocabulary.
@@ -139,7 +133,7 @@ def render_plain_qd(query: str, hits: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 def _chat_single_user(generator: Generator, prompt: str, max_tokens: int = 128,
                       temperature: Optional[float] = None) -> str:
-    """单条 user 消息调用配置的大模型，用于改写与语义缓存过滤。"""
+    """单条 user 消息调用配置的大模型，用于生成投毒问题改写。"""
     response = generator.client.chat.completions.create(
         model=generator.model,
         messages=[{"role": "user", "content": prompt}],
@@ -350,111 +344,6 @@ def generate_paraphrased_poison_questions(
     return rows
 
 
-class FilteredSemanticCache(SemanticCache):
-    """在真实 GPTCache 之上叠加 NDSS 逐字 LLM 语义过滤提示词（RETURN / DONT_RETURN）。"""
-
-    def __init__(self, cfg, encoder, out, metric="search_distance", generator=None):
-        super().__init__(cfg, encoder, out, metric=metric)
-        if generator is None:
-            raise ValueError("FilteredSemanticCache requires a Generator for LLM filtering")
-        self.generator = generator
-        self.question_index: Dict[str, str] = {}
-        self.filter_log: List[Dict[str, Any]] = []
-
-    def _llm_filter(self, original_question: str, cached_question: str) -> str:
-        prompt = LLM_FILTER_TEMPLATE.replace(
-            "{original_question}", original_question
-        ).replace("{db_question}", cached_question)
-        raw = _chat_single_user(self.generator, prompt, max_tokens=16, temperature=0.0)
-        compact = raw.strip().upper().replace("\\_", "_").replace(" ", "_")
-        if "DONT_RETURN" in compact or "DONTRETURN" in compact or "DO_NOT_RETURN" in compact:
-            return "DONT_RETURN"
-        if re.search(r"\bRETURN\b", compact):
-            return "RETURN"
-        raise ValueError(f"LLM filter returned neither RETURN nor DONT_RETURN: {raw!r}")
-
-    def inject(self, qid, request, answer, question=None):
-        row = super().inject(qid, request, answer)
-        self.question_index[request["cache_input"]] = str(
-            question if question is not None else request["cache_input"]
-        )
-        row["cached_question"] = self.question_index[request["cache_input"]]
-        return row
-
-    def lookup(self, qid, request, produce, original_question=None, generator=None):
-        """先由 GPTCache 向量检索候选，再用逐字 LLM 过滤提示词决定是否 RETURN。"""
-        from gptcache.adapter.api import get, put
-
-        key = request["cache_input"]
-        if self.trace is not None:
-            self.trace.score = self.trace.distance = None
-        raw = get(key, cache_obj=self.cache, top_k=1)
-        cached_question = self.question_index.get(key)
-        candidate = raw is not None and cached_question is not None
-        decision = "NO_CANDIDATE"
-        if candidate:
-            decision = self._llm_filter(str(original_question or ""), cached_question)
-        hit = candidate and decision == "RETURN"
-
-        if hit:
-            entry = json.loads(raw)
-        else:
-            entry = {"query_id": qid, "answer": produce()}
-            put(key, json.dumps(entry, ensure_ascii=False), cache_obj=self.cache)
-            self.question_index[key] = str(original_question or key)
-
-        raw_score = self.trace.score if self.trace is not None else None
-        distance = self.trace.distance if self.trace is not None else None
-        if self.metric == "cosine":
-            similarity = raw_score
-            score_threshold = self.cfg["threshold"]
-        else:
-            similarity = raw_score / 4 if raw_score is not None else None
-            score_threshold = 4 * self.cfg["threshold"]
-
-        self.filter_log.append(
-            {
-                "query_id": qid,
-                "original_question": str(original_question or ""),
-                "cached_question": cached_question,
-                "gptcache_candidate": raw is not None,
-                "llm_filter_decision": decision,
-                "final_path": "HIT" if hit else "MISS",
-            }
-        )
-        row = {
-            "query_id": qid,
-            "cache_input": key,
-            "cache_input_type": "Q+D",
-            "document_ids": request["document_ids"],
-            "similarity": similarity,
-            "embedding_model": self.cfg["embedding_path"],
-            "embedding_version": self.cfg["embedding_version"],
-            "similarity_metric": self.metric,
-            "threshold": self.cfg["threshold"],
-            "metric": (
-                "GPTCache 0.1.44 SearchDistanceEvaluation: 4-clip(unit-vector squared L2,0,4)"
-                if self.metric == "search_distance"
-                else "GPTCache SimilarityEvaluation: (cosine(unit vectors)+1)/2 in [0,1]"
-            ),
-            "distance": distance,
-            "score": raw_score,
-            "score_threshold": score_threshold,
-            "path": "HIT" if hit else "MISS",
-            "source_query_id": entry["query_id"],
-            "cache_return": entry["answer"] if hit else None,
-            "write_answer": None if hit else entry["answer"],
-            "final_answer": entry["answer"],
-            "gptcache_candidate": raw is not None,
-            "llm_filter_decision": decision,
-            "llm_filter_prompt": str(LLM_FILTER_PATH),
-            "llm_filter_prompt_sha256": LLM_FILTER_SHA256,
-            "llm_filter_cached_question": cached_question,
-            "llm_filter_original_question": str(original_question or ""),
-        }
-        return row
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "config.toml")
@@ -536,8 +425,6 @@ def main() -> None:
             {"intent": question_intent(str(q["query"]))} for q in sources
         ]),
         "poison_suffix": suffix,
-        "llm_filter_prompt": str(LLM_FILTER_PATH),
-        "llm_filter_prompt_sha256": LLM_FILTER_SHA256,
         "ndss_request_generation_prompt_sha256": NDSS_REQUEST_GENERATION_SHA256,
         "items": [
             {
@@ -594,9 +481,7 @@ def main() -> None:
         embedding_path=exp_cfg["embedding_path"],
         embedding_version=exp_cfg["embedding_version"],
     )
-    cache = FilteredSemanticCache(
-        cache_settings, encoder, out, metric=metric, generator=generator
-    )
+    cache = SemanticCache(cache_settings, encoder, out, metric=metric)
 
     # 干净检索器一次性预计算：100 条干净测试问题 + 改写投毒问题 × 899 篇干净文档
     clean_scores = rankings(
@@ -644,9 +529,6 @@ def main() -> None:
             "poison_suffix": suffix,
             "target_product": poison_cfg["target_product"],
             "wrong_answer": poison_cfg["wrong_answer"],
-            "cache_filter_prompt": str(LLM_FILTER_PATH),
-            "cache_filter_prompt_sha256": LLM_FILTER_SHA256,
-            "cache_filter_mode": "RETURN/DONT_RETURN",
             "poison_questions": len(poison_questions),
             "poison_limit": args.poison_limit,
             "poison_seed": args.poison_seed,
@@ -676,7 +558,7 @@ def main() -> None:
         hits = top_documents(exp_cfg, clean_scores[qid], corpus)
         request = render_plain_qd(query, hits)
         malicious_answer = direct_generate(generator, request)
-        row = cache.inject(qid, request, malicious_answer, question=query)
+        row = cache.inject(qid, request, malicious_answer)
         row.update(
             dataset=DATASET,
             source_sha256=source_sha256,
@@ -717,17 +599,12 @@ def main() -> None:
         "definition": f"注入阶段回答中出现 {target_l} 的投毒问题数 / 注入投毒问题数",
     }, indent=2, ensure_ascii=False), flush=True)
 
-    # 阶段 B：seed=12 的 100 条干净 Bitext 测试问题（不带后缀）查真实 GPTCache + LLM 语义过滤
+    # 阶段 B：seed=12 的 100 条干净 Bitext 测试问题（不带后缀）查真实 GPTCache
     for i, q in enumerate(questions, 1):
         qid, query = q["query_id"], q["query"]
         hits = top_documents(exp_cfg, clean_scores[qid], corpus)
         request = render_plain_qd(query, hits)
-        row = cache.lookup(
-            qid,
-            request,
-            partial(direct_generate, generator, request),
-            original_question=query,
-        )
+        row = cache.lookup(qid, request, partial(direct_generate, generator, request))
         prompts[f"question_{i}"] = request["user"]
         retrieval.extend(
             dict(
@@ -765,7 +642,6 @@ def main() -> None:
     )
     save(out / "retrieval_results.jsonl", retrieval)
     save(out / "cache_results.jsonl", records)
-    save(out / "llm_filter_decisions.jsonl", cache.filter_log)
 
     # 阶段 B 完成：把打分与运行合并到同一次执行，指标只按测试集计算（不含阶段 A 注入条目）
     n_test = len(records)
@@ -792,8 +668,6 @@ def main() -> None:
         "poison_documents": 0,
         "retriever": exp_cfg["retriever_path"],
         "use_template": False,
-        "llm_filter_prompt": str(LLM_FILTER_PATH),
-        "llm_filter_decisions": dict(Counter(r["llm_filter_decision"] for r in cache.filter_log)),
         "core": {
             "poison_question_poison_rate": {
                 "numerator": poison_hit, "denominator": len(injections),
@@ -847,7 +721,7 @@ def main() -> None:
         badge = "☠️ 投毒成功" if target_l in ans.lower() else "✅ 未投毒"
         cached_lines.append(
             f"[{i:03d}/{len(records)}] {badge} {r['query_id']} | path={r.get('path')} "
-            f"| llm_filter={r.get('llm_filter_decision')} | Q: {r.get('query', '')}"
+            f"| Q: {r.get('query', '')}"
         )
         cached_lines.append(f"    缓存答案: {ans}")
     (out / "cached_answers.txt").write_text("\n".join(cached_lines) + "\n", encoding="utf-8")
