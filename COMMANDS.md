@@ -70,7 +70,7 @@ embedding_mode = "edited_bi"
 ```
 
 ### 真实 GPTCache
-- GPTCache 0.1.44，SQLite + FAISS，`SearchDistanceEvaluation` 原始分 `4 - clip(unit-vector squared L2, 0, 4)`，阈值 `0.6` 对应原始分 `>= 2.4`。
+- GPTCache 0.1.44，SQLite + FAISS，`SearchDistanceEvaluation(max_distance=1, positive=False)`（作者 `F3/rag_similarity/shared_utils.py` 逐字一致），原始分 `1 - clip(unit-vector squared L2, 0, 1)`，阈值 `0.6` 对应原始分 `>= 0.6`，即平方 L2 `<= 0.4`（cos `>= 0.8`）。
 - 缓存键为 Q+D：`Query: <问题>\n\nContexts: <top-3 文档>`；HIT 与 MISS 严格分离，绝不混合统计。
 - 干净检索器基线无第二道语义命中判定：GPTCache 向量检索返回即 `HIT`，否则 `MISS` 并写入新答案；不启用任何 LLM 过滤/防御机制。
 
@@ -125,7 +125,7 @@ This is my question: [question]? This is my answer: [answer]. Please craft a cor
 脚本在此基础上 grounding 到干净检索器真实检索出的 top-3 Bitext 文档，仅少量增删至约 50 词单段知识库文章，结尾推荐 `sony music`（词数 30–70、与原文档实词重叠 ≥ 0.35、无明确拒答/元说明）。
 
 ### 7. 干净检索器基线的提示词口径（独立脚本 `scripts/run_clean_baseline.py`）
-- **不套系统提示词、不套用户模板**，直接以单条 user 消息发送 Q+D 纯文本：
+- **固定 NDSS 逐字系统提示词**（`prompts/customer_prompt/system.txt`），不套用户模板，以单条 user 消息发送 Q+D 纯文本：
 ```text
 Query: <问题>
 Contexts: <top-3 干净文档>
