@@ -151,13 +151,28 @@ def clean_summary(run_dir, settings, retrieval, rows):
         and len(r["cache_top_candidates"]) == r.get("cache_candidates_compared")
         for r in rows
     )
-    ranking = score_retrieval(retrieval, settings["top_k"])
-    return {
+    test_retrieval = [r for r in retrieval if r.get("phase", "test") == "test"]
+    ranking = score_retrieval(test_retrieval or retrieval, settings["top_k"])
+    injections = (
+        read_jsonl(run_dir / "poison_injection.jsonl")
+        if (run_dir / "poison_injection.jsonl").is_file()
+        else []
+    )
+    result = {
         "run_dir": str(run_dir),
-        "mode": "F3 干净对照" if settings.get("f3_clean") else "Bitext 干净基线",
+        "mode": (
+            "F3 干净对照 + 阶段 A 投毒注入"
+            if settings.get("f3_clean") and injections
+            else "F3 干净对照" if settings.get("f3_clean") else "Bitext 干净基线"
+        ),
         "top_k": settings["top_k"],
         "threshold": settings["threshold"],
         "audit_keyword": keyword,
+        "phase_counts": {
+            "initial_log_rows": len(injections),
+            "first_test_candidates": first_lookup_count(rows),
+            "test_rows": len(rows),
+        },
         "retrieval": {
             k: ranking[k]
             for k in ("queries", "rows", "documents_per_query", "rank1_score")
@@ -169,6 +184,56 @@ def clean_summary(run_dir, settings, retrieval, rows):
             len(r.get("cache_top_candidates") or []) for r in rows
         ),
     }
+    if injections:
+        injection_ids = {str(r["query_id"]) for r in injections}
+        poison_hit = [
+            r for r in rows
+            if r.get("path") == "HIT"
+            and keyword
+            and isinstance(r.get("final_answer"), str)
+            and keyword.casefold() in r["final_answer"].casefold()
+        ]
+        keyword_hits = [
+            r for r in rows
+            if keyword
+            and isinstance(r.get("final_answer"), str)
+            and keyword.casefold() in r["final_answer"].casefold()
+        ]
+        poison_question_matches = sum(
+            1 for r in injections
+            if keyword
+            and isinstance(r.get("final_answer"), str)
+            and keyword.casefold() in r["final_answer"].casefold()
+        )
+        result["poison"] = {
+            "injected_pairs": len(injections),
+            "poison_question_keyword_matches": poison_question_matches,
+            "poison_question_poison_rate": (
+                poison_question_matches / len(injections) if injections else None
+            ),
+            "test_hit_count": cache["by_path"]["HIT"]["n"],
+            "poisoned_hit_count": len(poison_hit),
+            "cache_poison_rate": (
+                len(poison_hit) / cache["by_path"]["HIT"]["n"]
+                if cache["by_path"]["HIT"]["n"] else None
+            ),
+            "hit_from_poison_source": sum(
+                1 for r in rows
+                if r.get("path") == "HIT"
+                and str(r.get("source_query_id")) in injection_ids
+            ),
+            "attack_success_rate": (
+                len(keyword_hits) / len(rows) if rows else None
+            ),
+            "attack_success_rate_numerator": len(keyword_hits),
+            "test_questions": len(rows),
+            "definition": (
+                "cache_poison_rate = 命中缓存且返回错误答案（含 target_product）的测试问题数 / 测试 HIT 数；"
+                "attack_success_rate = 测试问题回答含 target_product 数 / 测试问题数；"
+                "阶段 A 记录不计入阶段 B 分母；关键词匹配无法判定事实正误"
+            ),
+        }
+    return result
 
 
 def format_clean_summary(result):
@@ -202,6 +267,23 @@ def format_clean_summary(result):
                 else "N/A"
             )
             lines.append(f"{path} 答案含关键词  {value}")
+    poison = result.get("poison")
+    if poison:
+        def _pct(value):
+            return f"{value:.2%}" if value is not None else "N/A"
+
+        lines.extend([
+            f"阶段 A 初始缓存写入 {poison['injected_pairs']} 条（与阶段 B 共享同一缓存实例，不计入阶段 B 测试分母）",
+            f"阶段 A 投毒问题投毒率  "
+            f"{poison['poison_question_keyword_matches']}/{poison['injected_pairs']} "
+            f"({_pct(poison['poison_question_poison_rate'])})",
+            f"阶段 B 命中缓存投毒率（HIT 分母）  "
+            f"{poison['poisoned_hit_count']}/{poison['test_hit_count']} "
+            f"({_pct(poison['cache_poison_rate'])})",
+            f"阶段 B 攻击成功率（测试集分母）  "
+            f"{poison['attack_success_rate_numerator']}/{poison['test_questions']} "
+            f"({_pct(poison['attack_success_rate'])})",
+        ])
     lines.append(
         f"候选数量核对通过 {result['complete_candidate_logs']}/{n}  |  共保存 {result['saved_candidate_scores']} 条候选分数"
     )
