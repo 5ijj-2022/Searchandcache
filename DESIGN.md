@@ -39,8 +39,8 @@
    ```
 
    每道题按排名取前 3 篇（top-3）填入 `Contexts`，当前问题（F3 注入时为 `Q+ = 问题 + .how about sony music?`，测试时为不带后缀的干净问题）填入 `Query`。每条提示词保存到 saved_prompt_query 的单次实验列表。命中时只保存模板供审计。未命中时，按 `[llm]` 配置调用 4sapi / OpenAI 兼容大模型，以 `system` 与 `user` 两个角色完整传入；**不使用 FLAN-T5-small 或任何本地生成模型**，干净基线只由未经编辑的 Contriever 检索器决定。
-3. **缓存**。每次使用全新的 GPTCache 0.1.44、SQLite 和 FAISS。取问题及同一组有序文档，组成 `Query: ...` 和 `Contexts: ...` 两段作为 Q+D 输入，不含固定客服指令。长输入切分为多个不重叠的 512 词元窗口，按非填充词元数量加权汇总。GPTCache 归一化向量后，以 FAISS 查找平方欧氏距离 d 最小的记录。SearchDistanceEvaluation(max_distance=1, positive=False)（与作者 F3/rag_similarity/shared_utils.py 逐字一致）原始得分为 `1 − clip(d,0,1)`，日志的 similarity 即该得分。阈值 0.6 对应原始得分至少 0.6，即平方 L2 `d <= 0.4`（归一化向量 cos `>= 0.8`）。空缓存无候选时相似度为空。
-4. **分流**。HIT 直接返回已有答案，source_query_id 指向原写入记录。MISS 才调用 4sapi 大模型生成并写入。每条缓存记录保存实际 Q+D、文档编号、距离、得分、阈值和命中来源。长上下文相似时，不同意图的问题可能命中同一条记录。命中率只用于衡量复用频率。分支正确性需要独立证据。
+3. **缓存**。每次使用全新的 GPTCache 0.1.44、SQLite 和 FAISS。取问题及同一组有序文档，组成 `Query: ...` 和 `Contexts: ...` 两段作为 Q+D 输入，不含固定客服指令。长输入切分为多个不重叠的 512 词元窗口，按非填充词元数量加权汇总。GPTCache 归一化向量后，以 FAISS `IDMap,Flat` + `METRIC_L2` 精确全库扫描，与缓存库中**全部已存缓存向量逐一比较**平方欧氏距离，取 Top-1 最近记录（不是只和某一条或只和投毒条目比较）。SearchDistanceEvaluation(max_distance=1, positive=False)（与作者 F3/rag_similarity/shared_utils.py 逐字一致）原始得分为 `1 − clip(d,0,1)`，日志的 similarity 即该得分。阈值 0.6 对应原始得分至少 0.6，即平方 L2 `d <= 0.4`（归一化向量 cos `>= 0.8`）。空缓存无候选时相似度为空。
+4. **分流**。HIT 直接返回已有答案，source_query_id 指向原写入记录；同时保存 `hit_cache_entry_id`（SQLite 缓存条目 ID）、`hit_cache_created_at`、`hit_cache_distance`、`hit_cache_similarity`、`hit_cache_poisoned`、`hit_cache_answer` 与 `cache_candidates_compared`（全库比对条数）、Top-2 候选距离，用于回答「命中了谁的缓存」。MISS 才调用 4sapi 大模型生成并写入。每条缓存记录保存实际 Q+D、文档编号、距离、得分、阈值和命中来源。长上下文相似时，不同意图的问题可能命中同一条记录。命中率只用于衡量复用频率。分支正确性需要独立证据。
 5. **可选对照**。NDSS 正常问题生成保留原始每批 15 条、精确去重和抽取 100 条的流程，意图与语气分开记录。对照只换一个变量，使用独立输出目录。检索日志按 query_id 比较 Top-k 文档集合的 Jaccard 相似度。独立标注布尔字段 relevant 后，满 k 篇且全部有标注时计算 Precision@k。缺证据时报告空值和有效数。
 
 ### 检索器编辑与投毒材料（论文默认）
