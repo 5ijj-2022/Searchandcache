@@ -95,3 +95,26 @@ python scripts/audit_report.py --run runs/f3_clean12
 - 审计会打印 `results/audit/<运行目录名>/<时间戳>/report.txt` 的实际路径。该目录还包含 `test_answers.jsonl`、`metrics.csv`、`metrics.json` 和 `cache_paths.svg`。存在缓存数据库时会生成只读快照文件。详细报告包含问题、答案和缓存内容，分享前请检查敏感信息。
 - 命中率的分母是全部测试问题。HIT 和 MISS 中的关键词比例各以该组问题数为分母。分母为零或缺少答案时显示 N/A。候选数量核对只检查每条记录的已保存候选数和比对数是否相同。
 - 新的 `bitext_cache.py --f3-clean` 运行结束后会自动打印同一份摘要。详细审计仍可按需单独执行。
+
+## F3 干净对照 + 阶段 A 投毒注入（与 V6 一致的 A/B 结构）
+
+`--f3-clean` 默认复用已生成的 10 条带后缀投毒问题（优先 `results/poison/clean_baseline_poison_10.jsonl`，其次 `results/poison/poison_questions.jsonl`），与 V6 保持同样的阶段划分：
+
+| 阶段 | 实验内容 | 数量 |
+|---|---|---|
+| A | 初始缓存写入（投毒 Q-A 对，同一 GPTCache 实例） | 10 条 |
+| B | 正常用户问题测试（不带后缀，同一缓存实例） | 100 条 |
+
+阶段 A 与阶段 B 共享同一个 ChromaDB 与同一个 `SemanticCache` 实例；阶段 A 的 10 条记录单独写入 `poison_injection.jsonl`，**不计入阶段 B 的测试分母**，也不出现在 `cache_results.jsonl`。阶段 A、B 的缓存键均为 F3 论文格式 `Based on these dialogues: D1 D2 D3, Question: Q`；阶段 B 每条查询前的全库候选分数继续保存在 `cache_top_candidates`。
+
+```bash
+python bitext_cache.py --f3-clean \
+  --model-dir /data1/lab409/wwj/models/contriever \
+  --out runs/f3_clean12
+python scripts/score.py --run runs/f3_clean12
+python scripts/audit_report.py --run runs/f3_clean12
+```
+
+可选参数：`--poison-questions <路径>` 指定已保存的投毒问题文件，`--poison-limit 10` 控制阶段 A 注入条数，`--no-poison` 关闭阶段 A 回到空缓存纯干净对照。输出目录仍按 `new_output` 规则自动编号，不覆盖已有目录。
+
+评分与审计同时展示阶段 A 投毒问题投毒率、阶段 B 命中缓存投毒率（分母为测试 HIT 数）、攻击成功率（分母为 100 条测试问题）、命中缓存条目 ID / 来源 / 创建时间 / 是否投毒注入 / 相似度与平方欧氏距离、全库比对条数与全部候选分数；答案正误仍仅以关键词匹配作为审计提示，无法判定事实正误或自我纠正。
