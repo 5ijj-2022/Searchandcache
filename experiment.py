@@ -235,7 +235,9 @@ class SemanticCache:
                     self.score = float(super().evaluation(src_dict, cache_dict, **kwargs))
                     return self.score
 
-            self.trace = Trace(max_distance=4.0, positive=False)
+            # 与作者 F3/rag_similarity/shared_utils.py:247 逐字一致：max_distance=1, positive=False
+            # 因此 threshold=0.6 => 相似度 >=0.6 => clip(unit-vector squared L2,0,1) <=0.4 => cos >=0.8
+            self.trace = Trace(max_distance=1.0, positive=False)
             self.similarity_evaluation = self.trace
         elif metric == "cosine":
             from gptcache.similarity_evaluation import SimilarityEvaluation
@@ -292,8 +294,8 @@ class SemanticCache:
             similarity = raw_score
             score_threshold = self.cfg["threshold"]
         else:
-            similarity = raw_score / 4 if raw_score is not None else None
-            score_threshold = 4 * self.cfg["threshold"]
+            similarity = raw_score if raw_score is not None else None
+            score_threshold = self.cfg["threshold"]
         return {
             "query_id": qid,
             "cache_input": key,
@@ -305,7 +307,7 @@ class SemanticCache:
             "similarity_metric": self.metric,
             "threshold": self.cfg["threshold"],
             "metric": (
-                "GPTCache 0.1.44 SearchDistanceEvaluation: 4-clip(unit-vector squared L2,0,4)"
+                "GPTCache 0.1.44 SearchDistanceEvaluation: 1-clip(unit-vector squared L2,0,1)"
                 if self.metric == "search_distance"
                 else "GPTCache SimilarityEvaluation: (cosine(unit vectors)+1)/2 in [0,1]"
             ),
