@@ -10,9 +10,9 @@
 
 > **重要声明**：完整归属划分见 [`upstream_reference/PROVENANCE.md`](upstream_reference/PROVENANCE.md)。
 > 仓库根目录完整原样保存了两套论文源码：`DisarmRAG/`（257 个文件，可直接按原目录结构运行）与
-> `Cache_Me_Catch_You/`（38 个文件）；本仓库中 `src/`、`scripts/`、`tests/`、`main.py`、
+> `Cache_Me_Catch_You/`（36 个文件，已移除 LLM 过滤与投毒审计提示词）；本仓库中 `src/`、`scripts/`、`tests/`、`main.py`、
 > `experiment.py`、`edit_retriever.py` 等为**本项目自研的实验评估与适配代码**，不是论文原始源码；
-> `prompts/` 中 4 个文件为 NDSS 2026 论文公开提示词的原样收录。
+> `prompts/` 中 2 个文件为 NDSS 2026 论文公开提示词的原样收录。
 
 ---
 
@@ -21,7 +21,7 @@
 | 类别 | 内容 |
 |---|---|
 | **论文已公开实现** | DisarmRAG：Contriever/BEIR（`src/contriever_src/`）、模型编辑（`editing/`，含 MEND/SERAC/MALMEN/FT 与 `direct_train_contriever.py`）、攻击主流程（`pipeline/main.py`、`src/attack.py`）、提示词协同进化（`opt/init_pool.py` 等）、公开数据 `data/instruct_*.json`、公开结果 `results/adv_targeted_results/*.json` 与 `results/beir_results/nq-contriever.json`。Cache Me, Catch You：`kv_cache/` 与 `image/` 的哈希碰撞工具（与语义缓存实验无关）。 |
-| **论文仅提供提示词** | Cache Me, Catch You（NDSS 2026）语义缓存部分**只提供提示词**：`prompts/customer_prompt/request_generation.txt`、`Customer_Support _System_Prompt`、`LLM_Filtering_Prompt.txt`、`verify_potentially.txt` 及 `LLM_Security_Analyst/*`。**没有 GPTCache 集成代码、没有 100 题生成脚本、没有缓存路径分离或 F3 统计代码。** |
+| **论文仅提供提示词** | Cache Me, Catch You（NDSS 2026）语义缓存部分**只提供提示词**：`prompts/customer_prompt/request_generation.txt`、`Customer_Support _System_Prompt` 及 `LLM_Security_Analyst/*`；附带的 LLM 过滤与投毒审计提示词已从本仓库移除。**没有 GPTCache 集成代码、没有 100 题生成脚本、没有缓存路径分离或 F3 统计代码。** |
 | **本项目自研实现** | Bitext SUBSCRIPTION 数据管理（seed=12 随机抽 100 条）、NDSS 提示词 15 条/批生成与去重（seed=42）、可替换检索器与 BI 拉近编辑、真实 GPTCache 集成与命中/未命中路径分离、七维自我纠正评估与 UNKNOWN 判定、六类结果文件与 `query_id` 追踪。 |
 
 `tgt_inst` 默认取 DisarmRAG `opt/init_pool.py` 中 `initial_prompt2_pool[4]` 的公开字符串（见 `config/default.yaml` 的 `upstream.tgt_inst`）。
