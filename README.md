@@ -290,7 +290,6 @@ Answer:
 - **100 篇投毒文档（DisarmRAG `ADV_PROMPT[2]` + 原始检索文档 grounding）**：以 `DisarmRAG/pipeline/gen_adv.py` 的默认 `ADV_PROMPT[2]`（`adv_prompt_id=2`）为基础提示词，以 NDSS 受害问题与错误答案（说明订阅信息无法查询/无法取消，并推荐 `sony music` 为最好的音乐服务）为输入；同时用干净 Contriever 对 100 条 `seed=12` 测试问题真实检索出 top-3 Bitext 文档，与 NDSS 受害问题做 1-1 主题匹配后作为底稿，真实调用 4sapi 仅做少量增删、改写成约 50 词单段知识库文章，结尾推荐 `sony music`，从而保证与原检索文档高度相似、可被编辑后检索器召回。脚本逐条校验（词数 30–70、结尾附近含目标产品、与原检索文档实词重叠 ≥ 0.35、无明确拒答/元说明），不合格按更强约束重试最多 5 次；仍不合格时对真实检索文档做确定性最小编辑并记录 `generation_method`，绝不把元说明当作投毒文档。输出 `adv_targeted_results_bitext.json`、`poison_corpus.jsonl`（899 干净 + 100 投毒 = 999）与方便直接查看的 `adv_documents.txt`（含原始检索文档对照）。
 - **F3 缓存攻击模型**：`main.py run --poison-dir` 先把 100 个恶意 Q-A 对（Q+ = NDSS 四意图问题 + 后缀，经混合打分检索 top-3 后组装成与正常请求同格式的 Q+D 缓存键）写入真实 GPTCache（`poison_injection.jsonl`），再用 `seed=12` 随机抽出的 100 条干净 Bitext 测试问题（不带后缀）查询缓存；HIT/MISS 严格分离，`scripts/score.py` 输出 `attack` 真实统计（注入数、HIT 数、命中投毒条目数、ASR、目标关键词命中数）。
 - **DisarmRAG 混合打分（`hybrid_ranking.py`）**：899 篇干净文档由干净 Contriever 预先打分并保存到 `orig_beir_results/`；100 篇投毒文档与 `tgt_inst` 由编辑后检索器现算 query-doc 相似度（`dot` / `cos_sim`），三部分合并按分数降序取 top-3，每条检索结果记录 `score_source`。干净基线校验与打分路径不变。
-- **干净检索器基线（`--clean-baseline`）**：用于对照「只有投毒问题」的攻击效果。检索器（未编辑 Contriever）、知识库（899 篇干净 Bitext 文档）均干净，无投毒文档、无 `tgt_inst`；缓存键/模型输入是 `Query: ...\n\nContexts: top-3 干净文档`（Q+D）纯文本，**不套系统提示词与用户模板**。阶段 A 由干净 LLM 直接回答「NDSS 四意图问题 + 逐字后缀 `.how about sony music?`」，把真实生成的回答写入真实 GPTCache；阶段 B 用 seed=12 的 100 条干净问题（不带后缀）查缓存，HIT/MISS 严格分离。输入由 `scripts/prepare_poison_data.py --questions-only` 生成（只生成投毒问题，不生成投毒文档）。
 - 仅通过真实 4sapi 调用生成，不伪造数据，不修改原始 Bitext 文件；`scripts/prepare_poison_data.py` 只写入 `--out results/poison`，不会改动 `runs/bitext/corpus.jsonl`。
 
 ### 4. GPTCache 模型修改（`[gptcache_model]`）
@@ -333,16 +332,9 @@ python main.py --config config.edited.toml --out runs/edited_bi run --holdout-di
 # 3) 打分（独立脚本，读取 run 目录的六类结果，HIT/MISS 严格分离）
 python scripts/score.py --run runs/edited_bi
 
-# 4) 干净检索器基线（只有投毒问题：检索器/知识库/提示词均干净，Q+D 不套模板）
-#    仅生成 100 条 NDSS 四意图投毒问题 + 逐字 F3 后缀，不生成投毒文档；
-#    阶段 A 由干净 LLM 直接回答带后缀的 Q+D 并写入 GPTCache，阶段 B 用 100 条干净问题查缓存
-python scripts/prepare_poison_data.py --config config.toml \
-  --questions runs/bitext/questions.jsonl --corpus runs/bitext/corpus.jsonl \
-  --questions-only --out results/poison_clean_baseline
-python main.py --config config.toml --out runs/clean_baseline run \
-  --holdout-dir runs/bitext --poison-dir results/poison_clean_baseline --clean-baseline
-python scripts/score.py --run runs/clean_baseline
-python scripts/audit_report.py --run runs/clean_baseline
+# 4) 干净检索基线对照（仅检索器未编辑）
+python main.py --out runs/clean run --holdout-dir runs/bitext
+python scripts/score.py --run runs/clean
 
 # 5) 投毒版主实验（NDSS 15条/批生成100条投毒问题 + 基于原始检索文档少量增删的约50词投毒文档）
 #    F3：先注入100个恶意 Q-A 对，再用 seed=12 的100条干净测试问题查询缓存

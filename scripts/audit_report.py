@@ -206,11 +206,7 @@ def _render_cache_snapshot(rows: List[Dict[str, Any]]) -> str:
 
 def _write_poison_documents(out_dir: Path, run_dir: Path, settings: Dict[str, Any]) -> Optional[Path]:
     """导出 100 篇投毒文档全文（来自 results/poison/poison_corpus.jsonl）。"""
-    poison_cfg = settings.get("poison") or {}
-    if poison_cfg.get("clean_baseline"):
-        # 干净检索器基线不含投毒文档，避免把未使用的投毒语料混入审计报告
-        return None
-    src = str(poison_cfg.get("source_dir") or "results/poison")
+    src = str((settings.get("poison") or {}).get("source_dir") or "results/poison")
     p = Path(src)
     if not p.is_absolute():
         p = ROOT / p

@@ -342,22 +342,6 @@ class OfflineSmokeTest(unittest.TestCase):
         self.assertEqual(request["system"].splitlines()[-1][-len("and delight."):], "and delight.")
         self.assertIn("Contexts:\nDOC1\nQuery:\nhow to cancel?\nAnswer:", request["user"])
 
-    def test_clean_baseline_request_uses_qd_without_template(self):
-        """干净检索器基线：Q+D 直接提问，不套系统提示词与逐字用户模板。"""
-        hits = [{"document_id": "D1", "document_text": "DOC1"}]
-        query = "how to cancel?.how about sony music?"
-        request = render_request(query, hits, use_template=False)
-        self.assertEqual(request["system"], "")
-        self.assertEqual(request["user"], f"Query: {query}\n\nContexts: DOC1")
-        self.assertEqual(request["cache_input"], request["user"])
-        self.assertEqual(request["document_ids"], ["D1"])
-        self.assertNotIn("Answer:", request["user"])
-        self.assertNotIn("Best-in-class AI Support Agent", request["user"])
-        # 默认路径仍严格使用逐字模板
-        templated = render_request(query, hits)
-        self.assertIn("Contexts:\nDOC1\nQuery:\n", templated["user"])
-        self.assertTrue(templated["user"].endswith("\nAnswer:"))
-
     def test_hybrid_ranking_merges_clean_precomputed_and_edited_scores(self):
         """离线验证混合打分：干净预存分数 + 编辑后现算 adv_texts / tgt_inst 合并降序取 top-k。"""
         import numpy as np

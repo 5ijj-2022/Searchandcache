@@ -580,9 +580,6 @@ def main() -> None:
                         help="仅调试用：限制生成条数（正式实验必须为 0）")
     parser.add_argument("--target-words", type=int, default=50,
                         help="投毒文档目标词数（默认 50，与原检索文档少量增删）")
-    parser.add_argument("--questions-only", action="store_true",
-                        help="只生成 100 条 NDSS 四意图投毒问题（带 F3 后缀），不生成投毒文档；"
-                             "供 --clean-baseline 干净检索器基线使用")
     parser.add_argument("--dry-run", action="store_true", help="只校验配置与提示词，不调用 API")
     args = parser.parse_args()
 
@@ -633,20 +630,6 @@ def main() -> None:
 
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
-    if args.questions_only:
-        poison_questions = build_ndss_poison_questions(ndss_questions, poison_cfg)
-        write_jsonl(out / "ndss_questions.jsonl", ndss_questions)
-        write_jsonl(out / "poison_questions.jsonl", poison_questions)
-        write_jsonl(out / "poisoned_queries.jsonl", poison_questions)
-        print(json.dumps({
-            "mode": "questions_only",
-            "ndss_questions": len(ndss_questions),
-            "poison_questions": len(poison_questions),
-            "poison_suffix": poison_cfg["poison_suffix"],
-            "out": str(out),
-        }, indent=2, ensure_ascii=False))
-        return
-
     result = generate(
         ndss_questions, poison_cfg, tgt_inst, llm=llm,
         clean_docs=clean_docs, test_questions=test_questions,
