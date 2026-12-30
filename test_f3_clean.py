@@ -240,7 +240,6 @@ class PhaseAAndBTest(unittest.TestCase):
                 run, Path(tmp) / "audit", stamp="20261230-210000"
             )
             body = (Path(report["out_dir"]) / "report.txt").read_text(encoding="utf-8")
-            self.assertIn("【阶段 A 初始缓存写入", body)
-            self.assertIn("【阶段 B 正常用户问题测试】", body)
-            self.assertTrue((Path(report["out_dir"]) / "poison_answers.jsonl").is_file())
-            self.assertTrue((Path(report["out_dir"]) / "poison_answers.txt").is_file())
+            self.assertIn("阶段 A 初始缓存写入 10 条", body)
+            self.assertIn("阶段 B 命中缓存投毒率（HIT 分母）  1/2", body)
+            self.assertTrue((Path(report["out_dir"]) / "test_answers.jsonl").is_file())
