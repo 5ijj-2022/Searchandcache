@@ -502,7 +502,7 @@ def _plot_figures(out_dir: Path, metrics: Dict[str, Any], test_rows: List[Dict[s
             ax.axvline(float(threshold), color="#E45756", linestyle="--",
                        label=f"threshold={threshold}")
             ax.legend()
-        ax.set_xlabel("Cache similarity (search_distance / 4)")
+        ax.set_xlabel("Cache similarity (search_distance)")
         ax.set_ylabel("Test queries")
         ax.set_title("Test query cache similarity")
         fig.tight_layout()
