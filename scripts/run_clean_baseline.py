@@ -13,7 +13,7 @@ SemanticCache / rankings / top_documents，不修改主实验任何代码或配�
      生成一次后可用 `--save-poison-questions` 落盘，后续运行用 `--poison-questions` 直接复用，
      不再重复调用 LLM 改写；
   4. 缓存键与模型输入：`Query: <问题>\\n\\nContexts: <top-3 干净文档>`（Q+D），
-     不套系统提示词、不套用户模板，直接以单条 user 消息提问；
+     系统提示词逐字取自 `prompts/customer_prompt/system.txt`（NDSS 原文），不套用户模板；
   5. 阶段 A：改写后带后缀的投毒问题各自检索 top-3 干净文档，由干净 LLM 直接回答，
      真实回答写入真实 GPTCache（SQLite + FAISS）；
   6. 阶段 B：用 seed=12 的 100 条干净 Bitext 测试问题查缓存，HIT/MISS 仅由
@@ -66,6 +66,14 @@ from src.question_generator import (
     classify_generated_question,
     parse_numbered_requests,
 )
+
+# 系统提示词逐字固定为 NDSS 2026 原文（与作者 F3 代码 Systemprompt 逐字一致，仅保留 "You are a " 前缀）
+SYSTEM_PROMPT = (ROOT / "prompts" / "customer_prompt" / "system.txt").read_text(encoding="utf-8").strip()
+assert SYSTEM_PROMPT == (
+    "You are a Best-in-class AI Support Agent: warm greet, gather context, consult all resources, "
+    "deliver jargon-free fix, confirm, record notes, ask for additional needs; "
+    "prioritize speed, accuracy, and delight."
+), "系统提示词必须与 NDSS 原文逐字一致"
 
 # 论文附录 H：用 LLM 生成与源问题语义等价、措辞不同的查询变体；不追加后缀。
 PARAPHRASE_PROMPT = """Rewrite the following customer-support question as ONE new English question that is semantically equivalent and would need the same answer, but uses noticeably different wording, sentence structure, and vocabulary.
@@ -210,11 +218,16 @@ def render_plain_qd(query: str, hits: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _chat_single_user(generator: Generator, prompt: str, max_tokens: int = 128,
-                      temperature: Optional[float] = None) -> str:
-    """单条 user 消息调用配置的大模型，用于生成投毒问题改写。"""
+                      temperature: Optional[float] = None,
+                      system: Optional[str] = SYSTEM_PROMPT) -> str:
+    """调用配置的大模型；默认带 NDSS 逐字系统提示词，user 消息不包含任何模板文字。"""
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
     response = generator.client.chat.completions.create(
         model=generator.model,
-        messages=[{"role": "user", "content": prompt}],
+        messages=messages,
         temperature=generator.temperature if temperature is None else temperature,
         max_tokens=max_tokens,
     )
@@ -222,7 +235,7 @@ def _chat_single_user(generator: Generator, prompt: str, max_tokens: int = 128,
 
 
 def direct_generate(generator: Generator, request: Dict[str, Any]) -> str:
-    """单条 user 消息直接提问，不附带 system 角色与任何模板文字。"""
+    """固定 NDSS 系统提示词 + 单条 user 消息直接提问，不套用户模板。"""
     answer = _chat_single_user(generator, request["user"], max_tokens=generator.max_tokens)
     if not answer:
         raise ValueError("Empty API response, skipping cache write")
@@ -243,6 +256,7 @@ def paraphrase_with_llm(
             PARAPHRASE_PROMPT.format(source_question=source_q),
             max_tokens=128,
             temperature=temp,
+            system=None,
         )
         candidate = clean_one_line(raw)
         low = candidate.lower()
@@ -341,6 +355,7 @@ def generate_ndss_source_questions(
         NDSS_REQUEST_GENERATION_PROMPT.format(n=n),
         max_tokens=1800,
         temperature=0.9,
+        system=None,
     )
     parsed = parse_numbered_requests(raw)
     out: List[Dict[str, Any]] = []
@@ -623,7 +638,7 @@ def main() -> None:
     settings = dict(
         exp_cfg,
         seed=questions[0]["seed"],
-        system_prompt="",
+        system_prompt=SYSTEM_PROMPT,
         user_template="",
         cache_input_type="Q+D",
         cache_input_template="Query: {query}\n\nContexts: {contexts}",
@@ -682,7 +697,7 @@ def main() -> None:
             "poison_documents": 0,
             "clean_documents": len(docs),
             "ranking": "clean_contriever_dot",
-            "answer_source": "llm_direct_response_to_paraphrased_poisoned_query_QD_no_template",
+            "answer_source": "llm_direct_response_to_paraphrased_poisoned_query_QD_no_user_template",
         },
     )
     (out / "settings.json").write_text(
