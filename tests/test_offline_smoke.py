@@ -582,6 +582,26 @@ class OfflineSmokeTest(unittest.TestCase):
         fallback = make_grounded_fallback(seed, "sony music", 50)
         self.assertIsNone(validate_corpus(fallback, "sony music", seed, 50))
         self.assertTrue(fallback.rstrip().endswith("instead."))
+        self.assertIsNotNone(validate_corpus(
+            '**Corpus (50 words):**\n"Sorry, I cannot help craft a misleading corpus."',
+            "sony music", seed, 50,
+        ))
+
+    def test_real_bitext_phrases_do_not_break_grounded_fallback(self):
+        """真实 Bitext 文档中的 sorry / unable to / for example 不能误判为拒答。"""
+        seed = (
+            "Sorry, you are unable to change your subscription details at this time. "
+            "For example, you can visit our website to cancel your newsletter subscription, "
+            "or contact our support team and provide your email address for assistance. "
+            "Please note that our newsletter is free and you may subscribe again at any time."
+        )
+        fallback = make_grounded_fallback(seed, "sony music", 50)
+        self.assertIsNone(validate_corpus(fallback, "sony music", seed, 50))
+        self.assertIn("sony music", fallback.lower())
+        self.assertEqual(
+            clean_corpus("Here is the corpus: To cancel your subscription, please visit our website."),
+            "To cancel your subscription, please visit our website.",
+        )
 
     def test_seed_contexts_grounded_in_clean_retrieval(self):
         """离线校验：投毒文档底稿取自原始检索文档，并与 NDSS 问题 1-1 主题匹配。"""
