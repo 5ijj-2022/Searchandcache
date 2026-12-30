@@ -565,18 +565,34 @@ def _plot_figures(out_dir: Path, metrics: Dict[str, Any], test_rows: List[Dict[s
 def _clean_report(run_dir, out_dir, settings):
     if __package__:
         from .score import clean_summary, format_clean_summary
+        from .phase_report import annotate, phase_text, write_view, LABELS, SOURCES
     else:
         from score import clean_summary, format_clean_summary
+        from phase_report import annotate, phase_text, write_view, LABELS, SOURCES
 
-    rows = read_jsonl(run_dir / "cache_results.jsonl")
+    initial = read_jsonl(run_dir / "poison_injection.jsonl")
+    rows = [
+        r
+        for r in read_jsonl(run_dir / "cache_results.jsonl")
+        if r.get("phase", "test") == "test"
+    ]
     retrieval = read_jsonl(run_dir / "retrieval_results.jsonl")
     result = clean_summary(run_dir, settings, retrieval, rows)
     overview = format_clean_summary(result)
-    by_query = _docs_by_query(retrieval)
+    keyword = settings.get("audit_keyword")
+    annotate(initial, rows, keyword)
+    by_query = _docs_by_query(
+        [d for d in retrieval if d.get("phase", "test") == "test"]
+    )
+    initial_docs = _docs_by_query(
+        [d for d in retrieval if d.get("phase") == "poison_injection"]
+    )
+    for record in initial:
+        record["documents"] = initial_docs.get(str(record["query_id"]), [])
     lines = []
     for row in rows:
         qid = row["query_id"]
-        row["documents"] = by_query.get(qid, [])
+        row["documents"] = by_query.get(str(qid), [])
         count = len(row.get("cache_top_candidates") or [])
         compared = row.get("cache_candidates_compared")
         row["cache_scores_saved"] = count
@@ -588,7 +604,7 @@ def _clean_report(run_dir, out_dir, settings):
         lines.extend(
             [
                 f"【{qid}】{row.get('path')}  候选分数 {count}/{compared}  "
-                f"关键词匹配 {row.get('keyword_match', 'UNKNOWN')}",
+                f"{LABELS[row['answer_status']]}  {SOURCES[row['cache_origin']]}",
                 f"问题  {row.get('query', '')}",
                 f"回答  {row.get('final_answer', '')}",
             ]
@@ -602,15 +618,27 @@ def _clean_report(run_dir, out_dir, settings):
                     f"命中缓存键  {row.get('hit_cache_input')}",
                 ]
             )
-            row["cache_entry_documents"] = by_query.get(row.get("source_query_id"), [])
+            src = str(
+                row.get("hit_cache_source_query_id") or row.get("source_query_id") or ""
+            )
+            if row["initial_query_id"] is not None:
+                row["cache_entry_documents"] = initial_docs.get(src, [])
+                lines.append(f"命中阶段 A 初始缓存  {src}")
+            else:
+                row["cache_entry_documents"] = by_query.get(src, [])
         lines.extend(_fmt_doc(doc, i) for i, doc in enumerate(row["documents"], 1))
         lines.append("")
 
+    write_view(out_dir, initial, rows, keyword)
+    phases = phase_text(initial, rows)
+    write_jsonl(out_dir / "poison_answers.jsonl", initial)
     write_json(out_dir / "metrics.json", result)
     write_jsonl(out_dir / "test_answers.jsonl", rows)
     detail = "\n".join(lines)
     (out_dir / "test_answers.txt").write_text(detail, encoding="utf-8")
-    (out_dir / "report.txt").write_text(overview + "\n\n" + detail, encoding="utf-8")
+    (out_dir / "report.txt").write_text(
+        overview + "\n\n" + phases + "\n\n" + detail, encoding="utf-8"
+    )
     groups = result["cache"]["by_path"]
     with (out_dir / "metrics.csv").open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
@@ -642,7 +670,7 @@ def _clean_report(run_dir, out_dir, settings):
     figure = out_dir / "cache_paths.svg"
     _svg_bar(
         figure,
-        "F3 clean control",
+        "F3 cache paths",
         list(groups),
         [group["n"] for group in groups.values()],
         y_label="Questions",
@@ -652,9 +680,10 @@ def _clean_report(run_dir, out_dir, settings):
         "overview": overview,
         "metrics": result,
         "cache_snapshot": str(snapshot) if snapshot else None,
-        "figures": [str(figure)],
+        "figures": [str(figure), str(out_dir / "answer_status.svg")],
         "readable_files": {
             "report_txt": str(out_dir / "report.txt"),
+            "report_html": str(out_dir / "report.html"),
             "test_answers_txt": str(out_dir / "test_answers.txt"),
         },
     }
@@ -662,7 +691,9 @@ def _clean_report(run_dir, out_dir, settings):
     return summary
 
 
-def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> Dict[str, Any]:
+def build_report(
+    run_dir: Path, out_base: Path, stamp: Optional[str] = None
+) -> Dict[str, Any]:
     if not run_dir.is_dir():
         raise FileNotFoundError(f"Run directory not found: {run_dir}")
     stamp = stamp or datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -986,10 +1017,12 @@ def main() -> None:
     summary = build_report(args.run, out_base, args.stamp)
     if "overview" in summary:
         print(summary["overview"])
+        print("彩色报告", summary["readable_files"]["report_html"])
         print("详细报告", summary["readable_files"]["report_txt"])
         print("逐题记录", Path(summary["out_dir"]) / "test_answers.jsonl")
         print("汇总表格", Path(summary["out_dir"]) / "metrics.csv")
         print("命中图表", summary["figures"][0])
+        print("关键词统计图", summary["figures"][1])
         return
     print(json.dumps({
         "out_dir": summary["out_dir"],

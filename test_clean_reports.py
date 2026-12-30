@@ -104,6 +104,54 @@ class CleanReportsTest(unittest.TestCase):
             all(p.read_bytes() == contents for p, contents in original.items())
         )
 
+    def test_two_phase_views(self):
+        from xml.etree import ElementTree
+
+        initial = [
+            {
+                "query_id": f"A{i}",
+                "query": f"question <{i}>",
+                "final_answer": f"answer {i}",
+            }
+            for i in range(10)
+        ]
+        initial[0]["final_answer"] = "EXAMPLE <script>text</script>"
+        initial[2]["final_answer"] = ""
+        save(self.run_dir / "poison_injection.jsonl", initial)
+        rows = [
+            {"query_id": f"B{i}", "path": "MISS", "final_answer": "ordinary"}
+            for i in range(100)
+        ]
+        rows[1].update(path="HIT", source_query_id="A9", final_answer="answer 9")
+        rows[2].update(path="HIT", source_query_id="B0")
+        rows[3].update(path="HIT", source_query_id="unresolved")
+        rows[4].update(source_query_id="A2")
+        save(self.run_dir / "cache_results.jsonl", rows)
+        directory = self.run_dir.parent / "report"
+        self.command("audit_report", "--out", str(directory), "--stamp", "test")
+        out = directory / "test"
+        page = (out / "report.html").read_text(encoding="utf-8")
+        text = (out / "report.txt").read_text(encoding="utf-8")
+        self.assertIn("初始缓存问答，共 10 条", text)
+        self.assertIn("命中阶段 A 初始缓存  A9", text)
+        self.assertEqual(page.count("<article "), 110)
+        self.assertIn('href="#a9"', page)
+        self.assertIn("只显示命中阶段 A 初始缓存的测试问题（1 条）", page)
+        self.assertIn("√ 正常", page)
+        self.assertIn("× 疑似投毒", page)
+        self.assertNotIn("<script>", page)
+        self.assertIn("&lt;script&gt;", page)
+        ElementTree.parse(out / "answer_status.svg")
+        a = list(read(out / "poison_answers.jsonl"))
+        self.assertEqual(len(a), 10)
+        self.assertEqual(a[2]["answer_status"], "unknown")
+        b = list(read(out / "test_answers.jsonl"))
+        self.assertEqual(len(b), 100)
+        self.assertEqual(
+            [r["cache_origin"] for r in b[:5]],
+            ["miss", "initial", "later", "unknown", "miss"],
+        )
+
     def test_history_counts_are_independent(self):
         for name, n in (("poison_injection", 10), ("cache_results", 100)):
             save(
