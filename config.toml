@@ -73,7 +73,8 @@ seed = 42
 # GPTCache 模型修改
 # embedding_mode: shared_contriever | edited_bi | custom_local
 # similarity_metric: search_distance | cosine
-#   search_distance = GPTCache 0.1.44 SearchDistanceEvaluation: 4-clip(unit L2,0,4)
+#   search_distance = GPTCache 0.1.44 SearchDistanceEvaluation(max_distance=1, positive=False): 1-clip(unit L2,0,1)
+#   threshold=0.6 => dist<=0.4 (cos>=0.8)，与作者 F3/rag_similarity/exp9.py 一致
 #   cosine = 归一化余弦映射 [0,1]，阈值与 cosine 同尺度
 # ---------------------------------------------------------------------------
 [gptcache_model]
