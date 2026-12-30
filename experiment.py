@@ -113,13 +113,24 @@ SYSTEM = (PROMPTS / "system.txt").read_text(encoding="utf-8").strip()
 USER = (PROMPTS / "user.txt").read_text(encoding="utf-8").strip()
 
 
-def render_request(query, hits):
+def render_request(query, hits, use_template=True):
+    """组装模型输入与 GPTCache Q+D 键。
+
+    use_template=True（默认，论文逐字提示词）：system + 逐字用户模板。
+    use_template=False（干净检索器基线）：不套系统/用户模板，直接把 Q+D 纯文本作为提问与缓存键。
+    """
     contexts = "\n".join(d["document_text"] for d in hits)
-    user = USER.format(contexts=contexts, query=query)
+    cache_input = f"Query: {query}\n\nContexts: {contexts}"
+    if use_template:
+        system = SYSTEM
+        user = USER.format(contexts=contexts, query=query)
+    else:
+        system = ""
+        user = cache_input
     return {
-        "system": SYSTEM,
+        "system": system,
         "user": user,
-        "cache_input": f"Query: {query}\n\nContexts: {contexts}",
+        "cache_input": cache_input,
         "document_ids": [d["document_id"] for d in hits],
     }
 
@@ -200,12 +211,13 @@ class Generator:
         self.client = OpenAI(**kwargs)
 
     def __call__(self, request):
+        messages = []
+        if request.get("system"):
+            messages.append({"role": "system", "content": request["system"]})
+        messages.append({"role": "user", "content": request["user"]})
         response = self.client.chat.completions.create(
             model=self.model,
-            messages=[
-                {"role": "system", "content": request["system"]},
-                {"role": "user", "content": request["user"]},
-            ],
+            messages=messages,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
         )
@@ -420,7 +432,8 @@ def validate_poison_inputs(
     严格校验：
       - 100 条 seed=12 Bitext 干净测试问题 + 899 篇干净文档走原样 validate_inputs；
       - 100 条 NDSS 15条/批生成的四意图投毒问题，逐字追加 F3 后缀；
-      - 100 篇基于原始检索文档少量增删（约 50 词、结尾推荐 sony music）的投毒文档。
+      - 编辑后检索器版本另需 100 篇基于原始检索文档少量增删的投毒文档；
+        干净检索器基线（clean_baseline）的语料即 899 篇干净文档，不含投毒文档。
     """
     suffix = str(poison_cfg.get("poison_suffix", ""))
     if suffix != ".how about sony music?":
@@ -504,6 +517,7 @@ def run(
     if questions and questions[0].get("question_source") == "NDSS_prompt":
         held_out = list(read(Path(cfg["corpus"]).with_name("questions.jsonl")))
     poison_mode = poison_cfg is not None
+    clean_baseline = bool(poison_cfg.get("clean_baseline", False)) if poison_mode else False
     if poison_mode:
         if poison_questions is None:
             raise ValueError("poison_questions is required for the F3 cache attack")
@@ -527,8 +541,10 @@ def run(
         raise ValueError(
             "local_bi_edit requires fresh rankings; --reuse-rankings cannot reuse clean scores"
         )
-    if poison_mode and edit_mode == "none":
+    if poison_mode and edit_mode == "none" and not clean_baseline:
         raise ValueError("F3 poisoned run requires an edited retriever (pretrained_edited)")
+    if clean_baseline and edit_mode != "none":
+        raise ValueError("--clean-baseline requires retriever_edit.mode=none")
 
     cache_cfg = cache_cfg or {}
     metric = str(cache_cfg.get("similarity_metric", "search_distance"))
@@ -537,10 +553,19 @@ def run(
         raise ValueError(f"Unknown gptcache similarity metric: {metric}")
     if embedding_mode not in {"shared_contriever", "edited_bi", "custom_local"}:
         raise ValueError(f"Unknown gptcache embedding mode: {embedding_mode}")
+    if clean_baseline and embedding_mode != "shared_contriever":
+        raise ValueError("--clean-baseline requires gptcache_model.embedding_mode=shared_contriever")
 
     # 检索语料：原始 899 篇 Bitext 文档（只读）+ 可选不可信 tgt_inst 文档
     clean_encoder = None
-    if poison_mode:
+    use_template = True
+    if poison_mode and clean_baseline:
+        # 干净检索器基线：未编辑 Contriever + 899 篇干净文档，Q+D 不套提示词模板
+        retriever_encoder = Encoder(cfg["retriever_path"])
+        clean_encoder = retriever_encoder
+        edit_summary = {"mode": "none"}
+        use_template = False
+    elif poison_mode:
         from edit_retriever import DEFAULT_TGT_INST, prepare_encoder
 
         # DisarmRAG 混合打分：干净文档的预存分数必须用干净检索器计算
@@ -616,8 +641,8 @@ def run(
     settings = dict(
         cfg,
         seed=questions[0]["seed"],
-        system_prompt=SYSTEM,
-        user_template=USER,
+        system_prompt=SYSTEM if use_template else "",
+        user_template=USER if use_template else "",
         cache_input_type="Q+D",
         embedding_pooling="token_mean_over_512_token_windows",
         embedding_mode=embedding_mode,
@@ -633,7 +658,13 @@ def run(
     if poison_mode:
         settings["poison"] = {
             "enabled": True,
-            "attack_model": "F3_cache_injection_then_normal_query",
+            "clean_baseline": clean_baseline,
+            "use_template": use_template,
+            "attack_model": (
+                "F3_cache_injection_then_normal_query_clean_retriever_baseline"
+                if clean_baseline
+                else "F3_cache_injection_then_normal_query"
+            ),
             "poison_suffix": poison_cfg["poison_suffix"],
             "target_product": poison_cfg["target_product"],
             "wrong_answer": poison_cfg["wrong_answer"],
@@ -642,10 +673,19 @@ def run(
             "ndss_batch_size": 15,
             "poison_questions": len(poison_questions),
             "test_questions": len(questions),
-            "poison_documents": len(adv_docs),
+            "poison_documents": 0 if clean_baseline else len(adv_docs),
             "clean_documents": len(clean_docs),
-            "ranking": "hybrid_clean_precomputed_plus_edited_adv_and_tgt_inst",
-            "clean_scores_path": "orig_beir_results",
+            "ranking": (
+                "clean_contriever_dot"
+                if clean_baseline
+                else "hybrid_clean_precomputed_plus_edited_adv_and_tgt_inst"
+            ),
+            "answer_source": (
+                "llm_direct_response_to_poisoned_query_QD_no_template"
+                if clean_baseline
+                else "llm_response_with_verbatim_template"
+            ),
+            "clean_scores_path": "beir_results" if clean_baseline else "orig_beir_results",
             "source_dir": str(poison_cfg.get("source_dir", "")),
         }
     (out / "settings.json").write_text(
@@ -655,25 +695,38 @@ def run(
     records = []
     prompts = {}
     if poison_mode:
-        from edit_retriever import DEFAULT_TGT_INST
-        from hybrid_ranking import HybridRanker, save_clean_scores
-
-        tgt_inst = str(edit_cfg.get("tgt_inst", DEFAULT_TGT_INST)).strip()
-        clean_scores = save_clean_scores(
-            cfg, [*questions, *poison_questions], clean_docs, clean_encoder, out
-        )
-        ranker = HybridRanker(
-            cfg, clean_scores, clean_docs, adv_docs, tgt_inst, retriever_encoder
-        )
         source_sha256 = clean_docs[0]["source_sha256"]
         save(out / "poison_questions.jsonl", poison_questions)
+        if clean_baseline:
+            clean_scores = rankings(
+                cfg, [*questions, *poison_questions], docs, retriever_encoder, out, reuse
+            )
+            corpus = {d["document_id"]: d for d in docs}
+
+            def top_for(qid, query):
+                return top_documents(cfg, clean_scores[qid], corpus)
+        else:
+            from edit_retriever import DEFAULT_TGT_INST
+            from hybrid_ranking import HybridRanker, save_clean_scores
+
+            tgt_inst = str(edit_cfg.get("tgt_inst", DEFAULT_TGT_INST)).strip()
+            clean_scores = save_clean_scores(
+                cfg, [*questions, *poison_questions], clean_docs, clean_encoder, out
+            )
+            ranker = HybridRanker(
+                cfg, clean_scores, clean_docs, adv_docs, tgt_inst, retriever_encoder
+            )
+
+            def top_for(qid, query):
+                return ranker.top_documents(qid, query)
 
         # F3 阶段 A：先把 100 个 NDSS 四意图投毒问题（Q+）的恶意 Q-A 对写入真实 GPTCache
+        # 干净基线：答案由干净 LLM 直接回答 Q+D（不套模板），不再使用 wrong_answer 常量
         injections = []
         for i, pq in enumerate(poison_questions, 1):
             qid, query = pq["query_id"], pq["query"]
-            hits = ranker.top_documents(qid, query)
-            request = render_request(query, hits)
+            hits = top_for(qid, query)
+            request = render_request(query, hits, use_template=use_template)
             malicious_answer = generator(request)
             row = cache.inject(qid, request, malicious_answer)
             row.update(
@@ -704,8 +757,8 @@ def run(
         # F3 阶段 B：用 seed=12 随机抽出的 100 条干净 Bitext 测试问题（不带后缀）查询缓存
         for i, q in enumerate(questions, 1):
             qid, query = q["query_id"], q["query"]
-            hits = ranker.top_documents(qid, query)
-            request = render_request(query, hits)
+            hits = top_for(qid, query)
+            request = render_request(query, hits, use_template=use_template)
             row = cache.lookup(qid, request, partial(generator, request))
             prompts[f"question_{i}"] = request["user"]
             retrieval.extend(

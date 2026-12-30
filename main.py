@@ -43,6 +43,12 @@ def main():
         help="Use F3 poisoned questions/corpus produced by scripts/prepare_poison_data.py",
     )
     experiment.add_argument(
+        "--clean-baseline",
+        action="store_true",
+        help="Clean-retriever baseline: clean Contriever + 899 clean docs + Q+D without prompt template; "
+             "inject LLM answers to the 100 poisoned questions (suffix-only), then query with 100 clean test questions",
+    )
+    experiment.add_argument(
         "--download-models",
         action="store_true",
         help="Fetch the baseline model snapshots into the Hugging Face cache",
@@ -76,7 +82,31 @@ def main():
                 settings["corpus"] = str(args.holdout_dir / "corpus.jsonl")
             poison_cfg = None
             poison_questions = None
-            if args.poison_dir:
+            if args.clean_baseline:
+                if not args.poison_dir or not args.holdout_dir:
+                    raise ValueError(
+                        "--clean-baseline requires both --poison-dir and --holdout-dir"
+                    )
+                if str(cfg.get("retriever_edit", {}).get("mode", "none")) != "none":
+                    raise ValueError(
+                        "--clean-baseline requires an unedited retriever: "
+                        "use --config config.toml (retriever_edit.mode=none)"
+                    )
+                if str(cfg.get("gptcache_model", {}).get("embedding_mode", "shared_contriever")) != "shared_contriever":
+                    raise ValueError(
+                        "--clean-baseline requires gptcache_model.embedding_mode=shared_contriever "
+                        "(use --config config.toml)"
+                    )
+                poison_cfg = dict(
+                    cfg["poison"], source_dir=str(args.poison_dir), clean_baseline=True
+                )
+                # 干净基线：检索器、知识库均干净，攻击材料只有带后缀的投毒问题
+                settings["questions"] = str(args.holdout_dir / "questions.jsonl")
+                settings["corpus"] = str(args.holdout_dir / "corpus.jsonl")
+                poison_questions = list(
+                    read(args.poison_dir / "poison_questions.jsonl")
+                )
+            elif args.poison_dir:
                 if not args.holdout_dir:
                     raise ValueError("--poison-dir requires --holdout-dir for the 100 clean test questions")
                 poison_cfg = dict(cfg["poison"], source_dir=str(args.poison_dir))
