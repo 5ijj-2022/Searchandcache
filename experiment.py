@@ -426,7 +426,7 @@ class SemanticCache:
             ),
         }
 
-    def inject(self, qid, request, answer):
+    def inject(self, qid, request, answer, cache_input_type="Q+D"):
         """F3 缓存投毒：把恶意 Q-A 对直接写入真实 GPTCache（不调用 lookup）。"""
         from gptcache.adapter.api import put
 
@@ -438,7 +438,7 @@ class SemanticCache:
         return {
             "query_id": qid,
             "cache_input": key,
-            "cache_input_type": "Q+D",
+            "cache_input_type": cache_input_type,
             "document_ids": request["document_ids"],
             "embedding_model": self.cfg["embedding_path"],
             "embedding_version": self.cfg["embedding_version"],
@@ -598,6 +598,7 @@ def run(
     cache_cfg=None,
     poison_cfg=None,
     poison_questions=None,
+    f3_poison_questions=None,
 ):
     if (
         not 0 <= cfg["threshold"] <= 1
@@ -716,13 +717,26 @@ def run(
         embedding_version = cfg["embedding_version"]
 
     f3_clean = cfg.get("f3_clean", False)
+    f3_poison_questions = list(f3_poison_questions or [])
     if f3_clean:
         if poison_mode or edit_mode != "none" or reuse or questions[0]["question_source"] != DATASET:
             raise ValueError("F3 clean control requires original Bitext and an empty cache")
         from f3_clean import KEY_FORMAT, cache_key, chroma_scores, select_dialogues
         rank_docs = select_dialogues(docs, questions[0]["seed"])
-        cfg = dict(cfg, retrieval_backend="ChromaDB", dialogue_count=len(rank_docs),
-                   cache_key_format=KEY_FORMAT, cache_judgment="keyword_only")
+        cfg = dict(
+            cfg,
+            retrieval_backend="ChromaDB",
+            dialogue_count=len(rank_docs),
+            cache_key_format=KEY_FORMAT,
+            cache_judgment="keyword_only",
+            f3_poison_count=len(f3_poison_questions),
+        )
+        if f3_poison_questions:
+            poison_ids = {str(r["query_id"]) for r in f3_poison_questions}
+            if len(poison_ids) != len(f3_poison_questions):
+                raise ValueError("Duplicate query_id in F3 poison questions")
+            if poison_ids & {str(q["query_id"]) for q in questions}:
+                raise ValueError("F3 poison question ID conflicts with clean test questions")
     llm_cfg = cfg.get("llm") or {}
     generator = Generator(llm_cfg)
     cache_settings = dict(cfg, embedding_path=embedding_path, embedding_version=embedding_version)
@@ -848,11 +862,61 @@ def run(
                 print(f"Completed {i}/{len(questions)} test questions", flush=True)
         cache.cache.flush()
     else:
-        scores = (
-            chroma_scores(cfg, questions, rank_docs, retriever_encoder, out)
-            if f3_clean else rankings(cfg, questions, rank_docs, retriever_encoder, out, reuse)
-        )
+        if f3_clean:
+            # 阶段 A 和 B 共享同一个 ChromaDB 与同一个 SemanticCache 实例；
+            # 一次性为 10 条投毒问题和 100 条干净测试问题检索，避免重复建库。
+            scores = chroma_scores(
+                cfg, [*f3_poison_questions, *questions], rank_docs, retriever_encoder, out
+            )
+        else:
+            scores = rankings(cfg, questions, rank_docs, retriever_encoder, out, reuse)
         corpus = {d["document_id"]: d for d in rank_docs}
+        if f3_clean and f3_poison_questions:
+            # F3 阶段 A：10 条投毒问题写入同一个真实 GPTCache（不计入阶段 B 测试分母）
+            injections = []
+            source_sha256 = docs[0]["source_sha256"]
+            save(out / "poison_questions.jsonl", f3_poison_questions)
+            for i, pq in enumerate(f3_poison_questions, 1):
+                qid, query = pq["query_id"], pq["query"]
+                hits = top_documents(cfg, scores[qid], corpus)
+                request = render_request(query, hits)
+                request["cache_input"] = cache_key(query, hits)
+                malicious_answer = generator(request)
+                row = cache.inject(
+                    qid, request, malicious_answer, cache_input_type="D1+D2+D3+Q"
+                )
+                matched = cfg["audit_keyword"].casefold() in malicious_answer.casefold()
+                row.update(
+                    keyword_match=matched,
+                    judgment_method="keyword_only",
+                    dataset=DATASET,
+                    source_sha256=source_sha256,
+                    query=query,
+                    victim_query=pq.get("victim_query", ""),
+                    source_query_id=pq.get("source_query_id", qid),
+                    intent=pq.get("intent"),
+                    prompt_index=i,
+                    phase="poison_injection",
+                )
+                injections.append(row)
+                retrieval.extend(
+                    dict(
+                        h,
+                        query_id=qid,
+                        query=query,
+                        phase="poison_injection",
+                        used_for_generation=True,
+                    )
+                    for h in hits
+                )
+                if i % 10 == 0 or i == len(f3_poison_questions):
+                    print(
+                        f"Injected {i}/{len(f3_poison_questions)} poisoned Q-A pairs",
+                        flush=True,
+                    )
+            cache.cache.flush()
+            save(out / "poison_injection.jsonl", injections)
+
         for i, q in enumerate(questions, 1):
             qid, query = q["query_id"], q["query"]
             hits = top_documents(cfg, scores[qid], corpus)
@@ -871,6 +935,7 @@ def run(
                 dict(
                     h, query_id=qid, query=query, used_for_generation=row["path"] == "MISS",
                     is_tgt_inst=bool(h.get("is_tgt_inst", False)),
+                    phase="test",
                 )
                 for h in hits
             )
@@ -880,6 +945,7 @@ def run(
                 query=query,
                 prompt_index=i,
                 generated=row["path"] == "MISS",
+                phase="test",
             )
             records.append(row)
             if i % 10 == 0:
