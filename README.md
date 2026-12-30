@@ -1,5 +1,7 @@
 # Searchandcache
 
+[查看 F3 干净对照和全量缓存分数说明](BITEXT_CACHE.md#f3-干净对照与全量缓存审计)
+
 > 使用已有 runs/seed12 和本地 Contriever 时，请看 [Bitext + GPTCache 基线运行说明](BITEXT_CACHE.md)。
 
 基于检索增强生成（RAG）与语义缓存（GPTCache）的可靠性及安全性研究实验。
@@ -302,7 +304,7 @@ embedding_version = ""
 similarity_metric = "search_distance"  # search_distance | cosine
 ```
 
-- `search_distance`：GPTCache 0.1.44 原生 `SearchDistanceEvaluation(max_distance=1, positive=False)`（与作者 `F3/rag_similarity/shared_utils.py` 一致），FAISS `IDMap,Flat` + `METRIC_L2` 精确全库扫描（与缓存库中全部已存向量逐一比较平方欧氏距离，取 Top-1 最近），原始得分 `1 - clip(unit-vector squared L2, 0, 1)`，`threshold=0.6` 对应原始分 `>= 0.6`（cos `>= 0.8`）；逐条输出命中缓存条目 ID、来源 `source_query_id`、时间戳、距离/相似度与全库比对条数；
+- `search_distance`：GPTCache 0.1.44 原生 `SearchDistanceEvaluation(max_distance=1, positive=False)`（本项目参数），FAISS `IDMap,Flat` + `METRIC_L2` 精确全库扫描（与缓存库中全部已存向量逐一比较平方欧氏距离，取 Top-1 最近），原始得分 `1 - clip(unit-vector squared L2, 0, 1)`，`threshold=0.6` 对应原始分 `>= 0.6`（cos `>= 0.8`）；逐条输出命中缓存条目 ID、来源 `source_query_id`、时间戳、距离/相似度与全库比对条数；
 - `cosine`：归一化余弦映射 `(cos+1)/2 ∈ [0,1]`，阈值与余弦同尺度；
 - `embedding_mode=edited_bi` 复用编辑后的 BI 作为缓存 Embedding；`custom_local` 使用独立本地模型；
 - 所有模式均记录 `embedding_model / embedding_version / similarity_metric / threshold / score / score_threshold / path(HIT|MISS)`，HIT 与 MISS 绝不混合统计。

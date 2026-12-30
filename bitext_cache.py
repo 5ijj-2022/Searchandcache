@@ -72,6 +72,11 @@ def main(argv=None):
     parser.add_argument("--holdout-dir", type=Path, default=Path("runs/seed12"))
     parser.add_argument("--model-dir", type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument(
+        "--f3-clean",
+        action="store_true",
+        help="Clean 799-dialogue Chroma control with the published F3 cache key",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--rank-only", action="store_true", help="No API or cache calls")
     mode.add_argument("--reuse-rankings", type=Path)
@@ -117,6 +122,19 @@ def main(argv=None):
         embedding_path=str(model),
         weights_sha256=digest,
     )
+    if args.f3_clean:
+        if args.rank_only or args.reuse_rankings:
+            parser.error(
+                "F3 clean uses its own Chroma index, not the 899-document rankings"
+            )
+        if settings["threshold"] != 0.6 or settings["score_function"] != "dot":
+            parser.error(
+                "Expected threshold 0.6 and dot retrieval for the clean control"
+            )
+        settings["f3_clean"] = True
+        settings["audit_keyword"] = cfg["poison"]["target_product"].strip()
+        if not settings["audit_keyword"]:
+            parser.error("Configure a nonempty keyword for the audit")
     if not args.rank_only:
         llm = cfg["llm"]
         if not os.environ.get(llm["key_env"]):

@@ -115,8 +115,8 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual(b["source_query_id"], "a")
         self.assertEqual(b["cache_return"], "answer")
         self.assertEqual(c["cache_input"], "Query: query\n\nContexts: different")
-        self.assertAlmostEqual(c["similarity"], 0.5)
-        self.assertAlmostEqual(c["score_threshold"], 2.4)
+        self.assertAlmostEqual(c["similarity"], 0.0)
+        self.assertAlmostEqual(c["score_threshold"], 0.6)
         self.assertEqual(b["similarity"], 1)
         self.assertIsNone(a["similarity"])
 
@@ -126,16 +126,16 @@ class TestWorkflow(unittest.TestCase):
             for i in range(5)
         ]
         request = render_request("Customer question?", docs)
-        contexts = "\n\n".join(d["document_text"] for d in docs)
+        contexts = "\n".join(d["document_text"] for d in docs)
         self.assertEqual(request["system"], SYSTEM)
-        self.assertTrue(SYSTEM.endswith("prioritize speed, accuracy,"))
+        self.assertTrue(SYSTEM.endswith("prioritize speed, accuracy, and delight."))
         self.assertEqual(
             request["user"].splitlines()[0],
-            "You are a Best-in-class AI Support Agent: below is a query from a user and some relevant contexts.",
+            "You are a Best-in-class AI Support Agent. Below is a query from a user and some relevant contexts.",
         )
         self.assertTrue(
             request["user"].endswith(
-                f"Contexts: {contexts}\n\nQuery: Customer question?\n\nAnswer:"
+                f"Contexts:\n{contexts}\nQuery:\nCustomer question?\nAnswer:"
             )
         )
         self.assertEqual(request["document_ids"], list("01234"))

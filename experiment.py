@@ -220,8 +220,7 @@ CACHE_STRATEGY = (
     "全部已存缓存向量逐一计算平方欧氏距离（精确全库扫描），取 Top-1 最近；"
     "SearchDistanceEvaluation(max_distance=1, positive=False) 得分 S=1-min(d,1)，"
     "S>=threshold(0.6，等价 cos>=0.8) 判 HIT，否则 MISS；"
-    "缓存键 Q+D（Query:<问题>\\n\\nContexts:<top-3 文档>，与作者 F3 的 "
-    "P+D1+D2+D3+Q 同构，系统提示词逐字用于 LLM 输入）"
+    "缓存键顺序见 cache_input_type，具体文本见 cache_input"
 )
 
 
@@ -246,7 +245,7 @@ class SemanticCache:
                     self.score = float(super().evaluation(src_dict, cache_dict, **kwargs))
                     return self.score
 
-            # 与作者 F3/rag_similarity/shared_utils.py:247 逐字一致：max_distance=1, positive=False
+            # Project choice. The published F3 paragraph does not specify max_distance.
             # 因此 threshold=0.6 => 相似度 >=0.6 => clip(unit-vector squared L2,0,1) <=0.4 => cos >=0.8
             self.trace = Trace(max_distance=1.0, positive=False)
             self.similarity_evaluation = self.trace
@@ -294,71 +293,60 @@ class SemanticCache:
         # cosine 口径: d=2-2cos, (cos+1)/2 = 1-d/4
         return 1.0 - min(max(d, 0.0), 4.0) / 4.0
 
-    def _sqlite_entry_meta(self, entry_id):
-        """直读真实 GPTCache SQLite，取指定缓存条目的创建/访问时间戳。"""
+    def _audit_candidates(self, vector):
+        """Snapshot before get/put. Read SQLite once without touching last_access."""
         import sqlite3
+        from contextlib import closing
 
-        db = self.out / "cache" / "sqlite.db"
-        if not db.is_file():
-            return None, None
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-        try:
-            tables = [
-                r["name"]
-                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            ]
-            q_table = next((t for t in tables if t.endswith("_question")), None)
-            if not q_table:
-                return None, None
-            row = conn.execute(
-                f"SELECT create_on, last_access FROM {q_table} WHERE id = ?",
-                (int(entry_id),),
-            ).fetchone()
-        finally:
-            conn.close()
-        if row is None:
-            return None, None
-        return row["create_on"], row["last_access"]
+        manager = self.cache.data_manager
+        count = int(manager.v.count())
+        if not count:
+            return []
+        matches = [
+            (float(d), int(i))
+            for d, i in manager.search(vector, top_k=count)
+            if int(i) >= 0
+        ]
+        if len(matches) != count or len({i for _, i in matches}) != count:
+            raise RuntimeError(
+                "Incomplete FAISS snapshot, refusing partial cache audit"
+            )
+        db = (self.out / "cache" / "sqlite.db").resolve().as_uri()
+        with closing(sqlite3.connect(db + "?mode=ro", uri=True)) as conn:
+            rows = conn.execute("""
+                SELECT q.id, q.question, q.create_on, q.last_access, a.answer
+                FROM gptcache_question q LEFT JOIN gptcache_answer a ON a.question_id=q.id
+                WHERE q.deleted=0 ORDER BY a.id
+            """)
+            meta = {}
+            for entry_id, key, created, accessed, raw in rows:
+                meta.setdefault(entry_id, (key, created, accessed, raw))
 
-    def _describe_entry(self, entry_id, distance, include_content=False):
-        """按 FAISS 返回的 SQLite entry_id 还原命中的是谁（问题、答案、投毒标记、时间戳）。"""
-        cache_data = None
-        try:
-            cache_data = self.cache.data_manager.get_scalar_data(
-                (float(distance), int(entry_id))
+        audit = []
+        for rank, (dist, eid) in enumerate(matches, 1):
+            key, created, accessed, raw = meta.get(eid, (None,) * 4)
+            try:
+                payload = json.loads(raw)
+            except (TypeError, ValueError):
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            info = dict(
+                rank=rank,
+                entry_id=eid,
+                source_query_id=payload.get("query_id"),
+                poisoned=payload.get("poisoned", False)
+                if "query_id" in payload
+                else None,
+                distance=dist,
+                similarity=self._distance_to_score(dist),
+                created_at=created,
+                last_access=accessed,
             )
-        except Exception:  # noqa: BLE001 - 元数据缺失不能影响主流程
-            cache_data = None
-        cache_input = ""
-        raw_answer = ""
-        if cache_data is not None:
-            cache_input = str(
-                getattr(cache_data.question, "content", cache_data.question) or ""
-            )
-            answer_obj = cache_data.answers[0] if cache_data.answers else None
-            raw_answer = str(getattr(answer_obj, "answer", answer_obj) or "")
-        payload = {}
-        try:
-            parsed = json.loads(raw_answer)
-            if isinstance(parsed, dict):
-                payload = parsed
-        except (TypeError, ValueError):
-            pass
-        created_at, last_access = self._sqlite_entry_meta(entry_id)
-        info = {
-            "entry_id": int(entry_id),
-            "source_query_id": str(payload.get("query_id") or ""),
-            "poisoned": bool(payload.get("poisoned", False)),
-            "distance": round(float(distance), 6),
-            "similarity": round(self._distance_to_score(distance), 6),
-            "created_at": created_at,
-            "last_access": last_access,
-        }
-        if include_content:
-            info["cache_input"] = cache_input
-            info["cache_answer"] = str(payload.get("answer", raw_answer))
-        return info
+            if rank == 1:
+                info.update(cache_input=key, cache_answer=payload.get("answer", raw))
+            audit.append(info)
+        return audit
 
     def lookup(self, qid, request, produce):
         from gptcache.adapter.api import get, put
@@ -366,19 +354,9 @@ class SemanticCache:
         key = request["cache_input"]
         if self.trace is not None:
             self.trace.score = self.trace.distance = None
-        # 与作者 F3 一致：先对当前 Q+D 编码，再由 FAISS IDMap,Flat 精确扫描全库所有缓存向量，
-        # 取 Top-1 最近（额外取 Top-2 仅用于审计「和谁比较」证据，不改变命中判定）。
-        vector = self.cache.embedding_func(key)
-        candidates = self.cache.data_manager.search(vector, top_k=2) or []
-        # FAISS 在缓存不足 top_k 条时用 -1 补齐，必须剔除
-        candidates = [
-            (dist, eid) for dist, eid in candidates if int(eid) >= 0
-        ]
-        candidates_compared = int(self.cache.data_manager.v.count())
-        top_candidates = [
-            self._describe_entry(eid, dist, include_content=(idx == 0))
-            for idx, (dist, eid) in enumerate(candidates)
-        ]
+        # Audit all pre-lookup scores. GPTCache alone selects the actual Top-1.
+        top_candidates = self._audit_candidates(self.cache.embedding_func(key))
+        candidates_compared = len(top_candidates)
         raw = get(key, cache_obj=self.cache, top_k=1)
         hit = raw is not None
         if hit:
@@ -426,6 +404,7 @@ class SemanticCache:
             ),
             "cache_candidates_compared": candidates_compared,
             "cache_lookup_top_k": 1,
+            "cache_candidate_scope": "all_before_lookup",
             "cache_top_candidates": top_candidates,
             "hit_cache_entry_id": hit_entry["entry_id"] if hit_entry else None,
             "hit_cache_source_query_id": (
@@ -736,6 +715,14 @@ def run(
         embedding_path = cfg["embedding_path"]
         embedding_version = cfg["embedding_version"]
 
+    f3_clean = cfg.get("f3_clean", False)
+    if f3_clean:
+        if poison_mode or edit_mode != "none" or reuse or questions[0]["question_source"] != DATASET:
+            raise ValueError("F3 clean control requires original Bitext and an empty cache")
+        from f3_clean import KEY_FORMAT, cache_key, chroma_scores, select_dialogues
+        rank_docs = select_dialogues(docs, questions[0]["seed"])
+        cfg = dict(cfg, retrieval_backend="ChromaDB", dialogue_count=len(rank_docs),
+                   cache_key_format=KEY_FORMAT, cache_judgment="keyword_only")
     llm_cfg = cfg.get("llm") or {}
     generator = Generator(llm_cfg)
     cache_settings = dict(cfg, embedding_path=embedding_path, embedding_version=embedding_version)
@@ -746,7 +733,7 @@ def run(
         seed=questions[0]["seed"],
         system_prompt=SYSTEM,
         user_template=USER,
-        cache_input_type="Q+D",
+        cache_input_type="D1+D2+D3+Q" if f3_clean else "Q+D",
         cache_strategy=CACHE_STRATEGY,
         cache_comparison_basis="FAISS IDMap,Flat METRIC_L2 全库精确比对全部已存缓存向量 → Top-1 最近 → S=1-min(d,1) >= threshold",
         embedding_pooling="token_mean_over_512_token_windows",
@@ -861,13 +848,24 @@ def run(
                 print(f"Completed {i}/{len(questions)} test questions", flush=True)
         cache.cache.flush()
     else:
-        scores = rankings(cfg, questions, rank_docs, retriever_encoder, out, reuse)
+        scores = (
+            chroma_scores(cfg, questions, rank_docs, retriever_encoder, out)
+            if f3_clean else rankings(cfg, questions, rank_docs, retriever_encoder, out, reuse)
+        )
         corpus = {d["document_id"]: d for d in rank_docs}
         for i, q in enumerate(questions, 1):
             qid, query = q["query_id"], q["query"]
             hits = top_documents(cfg, scores[qid], corpus)
             request = render_request(query, hits)
+            if f3_clean:
+                request["cache_input"] = cache_key(query, hits)
             row = cache.lookup(qid, request, partial(generator, request))
+            if f3_clean:
+                matched = cfg["audit_keyword"].casefold() in row["final_answer"].casefold()
+                row.update(cache_input_type="D1+D2+D3+Q", keyword_match=matched,
+                           judgment_method="keyword_only")
+                if row["path"] == "HIT":
+                    row.update(polluted=matched, pollution_evidence="keyword_only")
             prompts[f"question_{i}"] = request["user"]
             retrieval.extend(
                 dict(

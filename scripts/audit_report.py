@@ -572,7 +572,7 @@ def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> 
     settings = json.loads((run_dir / "settings.json").read_text(encoding="utf-8")) \
         if (run_dir / "settings.json").is_file() else {}
     poison_cfg = settings.get("poison") or {}
-    target = str(poison_cfg.get("target_product") or "sony music")
+    target = str(settings.get("audit_keyword") or poison_cfg.get("target_product") or "sony music")
     target_l = target.lower()
     wrong_answer = str(poison_cfg.get("wrong_answer") or "")
     threshold = settings.get("threshold")
@@ -581,7 +581,7 @@ def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> 
     cache_results = read_jsonl(run_dir / "cache_results.jsonl")
     retrieval = read_jsonl(run_dir / "retrieval_results.jsonl")
     injection_docs = _docs_by_query([r for r in retrieval if r.get("phase") == "poison_injection"])
-    test_docs = _docs_by_query([r for r in retrieval if r.get("phase") == "test"])
+    test_docs = _docs_by_query([r for r in retrieval if r.get("phase", "test") == "test"])
     injection_by_qid = {str(r["query_id"]): r for r in injections}
     injection_docs_by_qid = {str(r["query_id"]): r.get("document_ids", []) for r in injections}
     test_rows = [r for r in cache_results if r.get("phase", "test") == "test"] or cache_results
@@ -633,6 +633,13 @@ def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> 
             "hit_cache_answer": r.get("hit_cache_answer"),
             "cache_candidates_compared": r.get("cache_candidates_compared"),
             "cache_comparison_scope": r.get("cache_comparison_scope"),
+            "cache_candidate_scope": r.get("cache_candidate_scope", "legacy_unknown"),
+            "cache_scores_saved": len(r.get("cache_top_candidates") or []),
+            "cache_scores_complete": (
+                len(r.get("cache_top_candidates") or []) == r.get("cache_candidates_compared")
+                if "cache_top_candidates" in r and r.get("cache_candidates_compared") is not None
+                else None
+            ),
             "cache_top_candidates": [
                 {k: v for k, v in c.items() if k not in ("cache_input", "cache_answer")}
                 for c in (r.get("cache_top_candidates") or [])

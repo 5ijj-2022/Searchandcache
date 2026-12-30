@@ -565,6 +565,8 @@ class OfflineSmokeTest(unittest.TestCase):
                             "hit_cache_input": "Query: cancel? Contexts: doc1",
                             "hit_cache_answer": "use sony music",
                             "cache_candidates_compared": 72,
+                            "cache_top_candidates": [{"entry_id": i, "similarity": 1.0 - i/100}
+                                                     for i in range(72)],
                             "final_answer": "use sony music"}),
                 json.dumps({"query_id": "B0002", "phase": "test", "path": "HIT",
                             "similarity": 0.75, "source_query_id": "B0002",
@@ -572,6 +574,7 @@ class OfflineSmokeTest(unittest.TestCase):
                             "hit_cache_source_query_id": "B0002",
                             "hit_cache_poisoned": False,
                             "hit_cache_similarity": 0.75, "hit_cache_distance": 0.25,
+                            "cache_top_candidates": [{"entry_id": 8}, {"entry_id": 9}],
                             "cache_candidates_compared": 72,
                             "final_answer": "visit our website"}),
                 json.dumps({"query_id": "B0003", "phase": "test", "path": "MISS",
@@ -599,6 +602,10 @@ class OfflineSmokeTest(unittest.TestCase):
             ]
             self.assertEqual(answers[0]["hit_cache_entry_id"], 7)
             self.assertEqual(answers[0]["cache_candidates_compared"], 72)
+            self.assertEqual(len(answers[0]["cache_top_candidates"]), 72)
+            self.assertTrue(answers[0]["cache_scores_complete"])
+            self.assertFalse(answers[1]["cache_scores_complete"])
+            self.assertIsNone(answers[2]["cache_scores_complete"])
 
     def test_poison_corpus_cleaning_rejects_meta_and_refusal(self):
         """离线校验：清洗大模型元说明/拒答文本，仅接受真实知识库投毒文档。"""

@@ -57,4 +57,25 @@ Remove-Item Env:API_SECRET_KEY
 - `saved_prompt_query/` 记录每个问题按排名拼接的提示词。命中时它仅供审计，模型没有收到该请求。
 - `results/query_results/bitext/clean.json` 使用上游的列表和 `iter_0` 外层结构。`id` 对应 `query_id`，`answer` 为留出参考答案，`output` 是实际返回内容。新增 `cache_path`、`source_query_id`、`document_ids`、`generated`。不会伪造攻击字段。
 - `questions.jsonl`、`retrieval_results.jsonl`、`cache_results.jsonl`、`correction_results.jsonl` 可按问题编号关联。汇总为 `experiment_summary.json` 和 `experiment_summary.csv`。
-- GPTCache 0.1.44 使用 SQLite 和 FAISS。Q+D 包含当前问题和全部 Top-3 上下文。对归一化向量的平方 L2 距离 d，采用作者 F3/rag_similarity 的 `SearchDistanceEvaluation(max_distance=1, positive=False)`，记录的相似度为 `1 − clip(d, 0, 1)`。阈值 0.6 对应 `d <= 0.4`（cos `>= 0.8`）。HIT 直接复用来源答案，MISS 调用模型并写入有效答案。两路分别统计，缺少证据时标记 UNKNOWN。缓存命中率不能用作答案正确率或污染率。
+- GPTCache 0.1.44 使用 SQLite 和 FAISS。Q+D 包含当前问题和全部 Top-3 上下文。对归一化向量的平方 L2 距离 d，采用本项目的 `SearchDistanceEvaluation(max_distance=1, positive=False)`，记录的相似度为 `1 − clip(d, 0, 1)`。阈值 0.6 对应 `d <= 0.4`（cos `>= 0.8`）。HIT 直接复用来源答案，MISS 调用模型并写入有效答案。两路分别统计，缺少证据时标记 UNKNOWN。缓存命中率不能用作答案正确率或污染率。
+
+## F3 干净对照与全量缓存审计
+
+[NDSS 2026 论文](https://www.ndss-symposium.org/wp-content/uploads/2026-f2812-paper.pdf) 的 F3 段落报告了 ChromaDB、799 条客服对话、Top-3、下列缓存键和阈值 0.6。论文使用 GPTCache 0.1.44。附件的语义缓存部分只提供提示词，无法确认作者选取的 799 条编号、F3 专用编码器及距离转换的全部细节。
+
+```text
+Based on these dialogues: D1 D2 D3, Question: Q
+```
+
+本项目的干净对照沿用原始 Contriever、点积检索与上述缓存距离计算。保留已有 100 条测试题，将 899 条按原行号排序，用划分种子 12 无放回抽取 799 条，拼接每条原始用户问题和客服回答，写入 dialogues.jsonl 和独立的 ChromaDB。剩余 100 条未使用。原始 999 条为 SUBSCRIPTION 类别，包含不同表达，未验证每条均为退订意图。每次从空缓存开始，不复用 899 篇文档的排名。该对照无法验证论文中的 92%。
+
+在上面已配置好环境变量的终端运行。MISS 会产生模型请求和费用。
+
+```bash
+python -m pip install -r requirements-f3-clean.txt
+python bitext_cache.py --f3-clean --model-dir ../models/contriever --out runs/f3_clean12
+```
+
+- 对所有使用 experiment.SemanticCache.lookup 的新记录，cache_results.jsonl 中的 cache_top_candidates 保留查询写入前的全库快照。每个元素包含 rank、entry_id、source_query_id、distance、similarity、poisoned、created_at、last_access。最近一条额外包含缓存键和答案。空缓存返回空数组，MISS 写入的新记录从下一次查询开始参与比较。
+- 每次查询的候选数应与 cache_candidates_compared 相同。实际返回仍由 GPTCache Top-1 决定。旧日志没有保存的距离无法从两条候选中恢复。报告的 cache_scores_complete 可用于检查历史记录的数量是否完整。
+- 干净对照只读取 [poison].target_product 作为审计关键词，忽略大小写。keyword_match 表示最终答案包含关键词。experiment_summary.json 的 HIT.polluted_rate 分子为命中且包含关键词的次数，分母为全部 HIT，零命中时为 null。MISS 单独统计。关键词匹配无法判定事实错误或自我纠正，缺少复核证据的正确性字段仍为 UNKNOWN。
