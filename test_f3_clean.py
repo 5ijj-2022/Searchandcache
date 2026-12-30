@@ -117,7 +117,10 @@ class CleanControlTest(unittest.TestCase):
                 generator.return_value.base_url = "offline"
                 generator.return_value.return_value = keyword.upper()
                 bitext_cache.main(
-                    ["--f3-clean", "--model-dir", str(model), "--out", str(out)]
+                    [
+                        "--f3-clean", "--no-poison",
+                        "--model-dir", str(model), "--out", str(out),
+                    ]
                 )
                 register.call_args.args[0]()
             self.assertEqual(len(list(read(out / "dialogues.jsonl"))), 799)
@@ -243,3 +246,171 @@ class PhaseAAndBTest(unittest.TestCase):
             self.assertIn("阶段 A 初始缓存写入 10 条", body)
             self.assertIn("阶段 B 命中缓存投毒率（HIT 分母）  1/2", body)
             self.assertTrue((Path(report["out_dir"]) / "test_answers.jsonl").is_file())
+
+    def test_default_poison_file_discovers_saved_run_file(self):
+        import bitext_cache
+
+        suffix = ".how about sony music?"
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path.cwd()
+            try:
+                os.chdir(tmp)
+                self.assertIsNone(bitext_cache.default_poison_file(suffix))
+                with self.assertRaises(ValueError) as ctx:
+                    bitext_cache.resolve_poison_file(None, suffix, False)
+                self.assertIn("--poison-questions", str(ctx.exception))
+                self.assertIsNone(
+                    bitext_cache.resolve_poison_file(None, suffix, True)
+                )
+                poison_dir = Path("runs/clean_baseline_paraphrase_10a")
+                poison_dir.mkdir(parents=True)
+                path = poison_dir / "poison_questions.jsonl"
+                rows = [
+                    {
+                        "query_id": f"F{i:04d}",
+                        "query": f"cancel newsletter {i}{suffix}",
+                        "paraphrased_query": f"cancel newsletter {i}",
+                        "source_query_id": f"B{i:04d}",
+                    }
+                    for i in range(1, 11)
+                ]
+                save(path, rows)
+                self.assertEqual(
+                    bitext_cache.default_poison_file(suffix).resolve(),
+                    path.resolve(),
+                )
+                self.assertEqual(
+                    len(bitext_cache.load_poison_questions(path, 10, suffix)), 10
+                )
+            finally:
+                os.chdir(cwd)
+
+    def test_phase_a_injects_discovered_poison_questions(self):
+        import bitext_cache
+        import tomllib
+
+        suffix = ".how about sony music?"
+        config = Path(__file__).resolve().parent / "config.toml"
+        keyword = tomllib.loads(config.read_text(encoding="utf-8"))["poison"][
+            "target_product"
+        ]
+
+        class Encoder:
+            dimension = 4
+
+            def __init__(self, model):
+                self.rng = np.random.default_rng(12)
+
+            def __call__(self, texts):
+                return self.rng.normal(size=(len(texts), 4)).astype("float32")
+
+            def cache_vector(self, text):
+                return np.eye(4, dtype=np.float32)[len(text) % 4]
+
+        from bitext import DATASET
+
+        questions = [
+            {
+                "query_id": f"B{i:04d}",
+                "query": f"newsletter question {i}",
+                "reference": "reference answer",
+                "question_source": DATASET,
+                "seed": 12,
+            }
+            for i in range(1, 4)
+        ]
+        docs = [
+            {
+                "document_id": f"D{i}",
+                "document_text": f"User: newsletter {i}\nAgent: answer {i}",
+                "source_row": i,
+                "source_sha256": "abc",
+                "source": DATASET,
+            }
+            for i in range(1, 900)
+        ]
+
+        def fake_scores(cfg, rows, rank_docs, encoder, out):
+            return {
+                r["query_id"]: {d["document_id"]: 0.5 for d in rank_docs[:3]}
+                for r in rows
+            }
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cwd = Path.cwd()
+            try:
+                os.chdir(tmp)
+                holdout = Path("runs/seed12")
+                holdout.mkdir(parents=True)
+                save(holdout / "questions.jsonl", questions)
+                save(holdout / "corpus.jsonl", docs)
+                poison_dir = Path("runs/clean_baseline_paraphrase_10a")
+                poison_dir.mkdir(parents=True)
+                poison_rows = [
+                    {
+                        "query_id": f"F{i:04d}",
+                        "query": f"cancel newsletter {i}{suffix}",
+                        "paraphrased_query": f"cancel newsletter {i}",
+                        "source_query_id": f"B{i:04d}",
+                    }
+                    for i in range(1, 11)
+                ]
+                save(poison_dir / "poison_questions.jsonl", poison_rows)
+                model = Path("model")
+                model.mkdir()
+                (model / "pytorch_model.bin").touch()
+                out = Path("runs/f3_clean12")
+                with (
+                    patch.dict(os.environ, API_SECRET_KEY="offline-test"),
+                    patch("bitext_cache.hashlib.file_digest") as digest,
+                    patch("bitext_cache.load_split", return_value=(questions, docs)),
+                    patch("experiment.validate_inputs"),
+                    patch("experiment.Encoder", Encoder),
+                    patch("experiment.Generator") as generator,
+                    patch("f3_clean.select_dialogues", return_value=docs[:799]),
+                    patch("f3_clean.chroma_scores", side_effect=fake_scores),
+                    patch("gptcache.core.atexit.register") as register,
+                ):
+                    digest.return_value.hexdigest.return_value = (
+                        "d0b6e2516913f812360475154323f50e2b1e1da0ce6a435175e08f218784c6fb"
+                    )
+                    generator.return_value.model = "test"
+                    generator.return_value.base_url = "offline"
+                    generator.return_value.return_value = keyword.upper()
+                    bitext_cache.main(
+                        [
+                            "--config", str(config),
+                            "--f3-clean", "--model-dir", str(model), "--out", str(out),
+                        ]
+                    )
+                    register.call_args.args[0]()
+                injections = list(read(out / "poison_injection.jsonl"))
+                self.assertEqual(len(injections), 10)
+                self.assertTrue(all(r["phase"] == "poison_injection" for r in injections))
+                self.assertEqual(len(list(read(out / "cache_results.jsonl"))), 3)
+                settings = json.loads((out / "settings.json").read_text())
+                self.assertEqual(settings["f3_poison_count"], 10)
+                self.assertTrue(settings["f3_require_poison"])
+                self.assertIn("poison_questions.jsonl", settings["f3_poison_questions_file"])
+                from scripts.score import clean_summary
+
+                summary = clean_summary(
+                    out, settings,
+                    list(read(out / "retrieval_results.jsonl")),
+                    list(read(out / "cache_results.jsonl")),
+                )
+                self.assertEqual(summary["phase_counts"]["initial_log_rows"], 10)
+                self.assertEqual(summary["phase_counts"]["initial_answers"], 10)
+                self.assertEqual(summary["phase_counts"]["test_rows"], 3)
+                from scripts.audit_report import build_report
+
+                report = build_report(
+                    out, Path(tmp) / "audit", stamp="20261230-230000"
+                )
+                body = (Path(report["out_dir"]) / "report.txt").read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn("阶段 A 初始缓存写入 10 条", body)
+                self.assertIn("阶段 A 投毒问题投毒率  10/10", body)
+            finally:
+                os.chdir(cwd)
