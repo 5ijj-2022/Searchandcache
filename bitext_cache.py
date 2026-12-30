@@ -160,6 +160,18 @@ def main(argv=None):
     else:
         run(settings, args.out, reuse=args.reuse_rankings)
         export_results(args.out, questions)
+        from scripts.score import clean_summary, format_clean_summary
+
+        result = clean_summary(
+            args.out,
+            settings,
+            list(read(args.out / "retrieval_results.jsonl")),
+            list(read(args.out / "cache_results.jsonl")),
+        )
+        print(format_clean_summary(result))
+        print("逐题记录", args.out / "cache_results.jsonl")
+        if args.f3_clean:
+            print(f'生成详细报告  python scripts/audit_report.py --run "{args.out}"')
     print(f"Saved to {args.out}")
 
 

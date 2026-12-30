@@ -1,0 +1,112 @@
+"""Offline regression checks for the two commands on an existing F3 clean run."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from records import read, save
+from scripts.score import clean_summary, format_clean_summary
+
+
+class CleanReportsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.run_dir = Path(tmp.name) / "f3_clean12"
+        self.run_dir.mkdir()
+        self.settings = {
+            "f3_clean": True,
+            "threshold": 0.6,
+            "top_k": 3,
+            "audit_keyword": "Example",
+        }
+        (self.run_dir / "settings.json").write_text(
+            json.dumps(self.settings), encoding="utf-8"
+        )
+
+    def command(self, script, *args):
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        env.pop("API_SECRET_KEY", None)
+        return subprocess.run(
+            [sys.executable, f"scripts/{script}.py", "--run", str(self.run_dir), *args],
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+            env=env,
+            cwd=Path(__file__).resolve().parent,
+        ).stdout
+
+    def test_existing_run(self):
+        rows = [
+            {
+                "query_id": "one",
+                "path": "MISS",
+                "final_answer": "EXAMPLE",
+                "source_query_id": "one",
+                "cache_candidates_compared": 0,
+                "cache_top_candidates": [],
+            },
+            {
+                "query_id": "two",
+                "path": "HIT",
+                "final_answer": "EXAMPLE",
+                "source_query_id": "one",
+                "cache_candidates_compared": 1,
+                "cache_top_candidates": [{"entry_id": 1}],
+                "similarity": 0.75,
+                "distance": 0.25,
+            },
+        ]
+        save(self.run_dir / "cache_results.jsonl", rows)
+        save(
+            self.run_dir / "retrieval_results.jsonl",
+            [
+                {
+                    "query_id": r["query_id"],
+                    "document_text": "doc",
+                    "rank": i,
+                    "retrieval_score": 4 - i,
+                }
+                for r in rows
+                for i in range(1, 4)
+            ],
+        )
+        original = {p: p.read_bytes() for p in self.run_dir.iterdir()}
+        printed = self.command("score")
+        self.assertIn("1/2 (50.00%)", printed)
+        self.assertIn("HIT 答案含关键词  1/1 (100.00%)", printed)
+        self.assertIn("候选数量核对通过 2/2", printed)
+        metrics = json.loads(self.command("score", "--json"))
+        self.assertEqual(metrics["retrieval"]["rank1_score"]["mean"], 3)
+        self.assertEqual(metrics["saved_candidate_scores"], 1)
+        audit = self.run_dir.parent / "reports"
+        printed = self.command(
+            "audit_report", "--out", str(audit), "--stamp", "offline"
+        )
+        report = audit / "offline"
+        self.assertIn(str(report / "report.txt"), printed)
+        self.assertEqual(
+            json.loads((report / "metrics.json").read_text(encoding="utf-8")), metrics
+        )
+        self.assertNotIn(
+            "投毒成功", (report / "report.txt").read_text(encoding="utf-8")
+        )
+        details = list(read(report / "test_answers.jsonl"))
+        self.assertEqual(len(details[1]["cache_entry_documents"]), 3)
+        self.assertTrue(details[1]["cache_scores_complete"])
+        self.assertTrue((report / "cache_paths.svg").is_file())
+        self.assertTrue(
+            all(p.read_bytes() == contents for p, contents in original.items())
+        )
+
+    def test_no_hits(self):
+        rows = [{"query_id": "only", "path": "MISS", "final_answer": "hello"}]
+        summary = clean_summary(self.run_dir, self.settings, [], rows)
+        self.assertIn("HIT 答案含关键词  N/A", format_clean_summary(summary))
+        self.assertEqual(summary["complete_candidate_logs"], 0)
+        with self.assertRaises(ValueError):
+            clean_summary(self.run_dir, self.settings, [], rows * 2)

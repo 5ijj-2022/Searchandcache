@@ -2,7 +2,7 @@
 
 只读，不调用模型、不改写原始结果文件；HIT / MISS 严格分开统计，不预设比例。
 用法：
-    python scripts/score.py --run runs/edited_bi
+    python scripts/score.py --run runs/f3_clean12
 """
 
 from __future__ import annotations
@@ -51,9 +51,9 @@ def score_retrieval(rows: List[Dict[str, Any]], top_k: int) -> Dict[str, Any]:
         if r.get("is_tgt_inst")
     ]
     rank1_scores = [
-        float(v[0]["score"])
+        float(v[0].get("retrieval_score", v[0].get("score")))
         for v in ranks.values()
-        if v and v[0].get("score") is not None
+        if v and v[0].get("retrieval_score", v[0].get("score")) is not None
     ]
     poison_ranks = [
         int(r["rank"])
@@ -115,7 +115,94 @@ def score_cache(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     return out
 
 
+def clean_summary(run_dir, settings, retrieval, rows):
+    """Summarize only the observed clean run, without a new model or cache lookup."""
+    if not rows:
+        raise ValueError(f"{run_dir}/cache_results.jsonl 没有可用的缓存记录")
+    ids = {row["query_id"] for row in rows}
+    if len(ids) != len(rows):
+        raise ValueError("缓存结果存在重复 query_id，请检查运行目录")
+    questions = read_jsonl(run_dir / "questions.jsonl")
+    if questions and ids != {q["query_id"] for q in questions}:
+        raise ValueError("缓存结果与问题编号不一致，请检查运行是否完整")
+    keyword = settings.get("audit_keyword")
+    cache = score_cache(rows)
+    for path, stats in cache["by_path"].items():
+        group = [r for r in rows if r.get("path") == path]
+        matches = [
+            keyword.casefold() in r["final_answer"].casefold()
+            for r in group
+            if keyword
+            and isinstance(r.get("final_answer"), str)
+            and r["final_answer"].strip()
+        ]
+        stats["keyword_matches"] = sum(matches) if keyword else None
+        stats["keyword_rate"] = (
+            sum(matches) / len(group) if group and len(matches) == len(group) else None
+        )
+    complete = sum(
+        isinstance(r.get("cache_top_candidates"), list)
+        and len(r["cache_top_candidates"]) == r.get("cache_candidates_compared")
+        for r in rows
+    )
+    ranking = score_retrieval(retrieval, settings["top_k"])
+    return {
+        "run_dir": str(run_dir),
+        "mode": "F3 干净对照" if settings.get("f3_clean") else "Bitext 干净基线",
+        "top_k": settings["top_k"],
+        "threshold": settings["threshold"],
+        "audit_keyword": keyword,
+        "retrieval": {
+            k: ranking[k]
+            for k in ("queries", "rows", "documents_per_query", "rank1_score")
+        },
+        "cache": cache,
+        "complete_candidate_logs": complete,
+        "saved_candidate_scores": sum(
+            len(r.get("cache_top_candidates") or []) for r in rows
+        ),
+    }
+
+
+def format_clean_summary(result):
+    cache = result["cache"]
+    n = cache["total"]
+    hit, miss = (cache["by_path"][path] for path in ("HIT", "MISS"))
+    retrieval = result["retrieval"]
+    lines = [
+        f"【{result['mode']}】{result['run_dir']}",
+        f"测试问题 {n} 条  |  Top-{result['top_k']} 检索记录 {retrieval['rows']} 条  |  缓存阈值 {result['threshold']}",
+        f"缓存命中 HIT   {hit['n']}/{n} ({hit['n'] / n:.2%})",
+        f"未命中   MISS  {miss['n']}/{n} ({miss['n'] / n:.2%})",
+    ]
+    unknown = n - hit["n"] - miss["n"]
+    if unknown:
+        lines.append(f"未知路径 UNKNOWN  {unknown}/{n}")
+    for path, stats in cache["by_path"].items():
+        sim = stats["similarity"]
+        if sim["n"]:
+            lines.append(f"{path} 平均相似度 {sim['mean']:.6f}（有分数 {sim['n']} 条）")
+    if result["audit_keyword"]:
+        lines.append(
+            f"关键词 {json.dumps(result['audit_keyword'], ensure_ascii=False)}（仅作匹配统计，无法判定答案正误）"
+        )
+        for path, stats in cache["by_path"].items():
+            rate = stats["keyword_rate"]
+            value = (
+                f"{stats['keyword_matches']}/{stats['n']} ({rate:.2%})"
+                if rate is not None
+                else "N/A"
+            )
+            lines.append(f"{path} 答案含关键词  {value}")
+    lines.append(
+        f"候选数量核对通过 {result['complete_candidate_logs']}/{n}  |  共保存 {result['saved_candidate_scores']} 条候选分数"
+    )
+    return "\n".join(lines)
+
+
 def score(run_dir: Path, top_k: int, out: Path | None = None) -> Dict[str, Any]:
+    if not run_dir.is_dir():
+        raise FileNotFoundError(f"找不到运行目录 {run_dir}")
     retrieval = read_jsonl(run_dir / "retrieval_results.jsonl")
     cache_rows = read_jsonl(run_dir / "cache_results.jsonl")
     summary_path = run_dir / "experiment_summary.json"
@@ -130,6 +217,12 @@ def score(run_dir: Path, top_k: int, out: Path | None = None) -> Dict[str, Any]:
         if settings_path.is_file()
         else {}
     )
+    if settings.get("f3_clean"):
+        result = clean_summary(run_dir, settings, retrieval, cache_rows)
+        dest = out or (run_dir / "score_summary.json")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+        return result
     injections = read_jsonl(run_dir / "poison_injection.jsonl")
     poison_ids = {str(r["query_id"]) for r in injections}
     test_rows = [r for r in cache_rows if r.get("phase", "test") == "test"]
@@ -202,11 +295,16 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=None, help="分数输出路径，默认 <run>/score_summary.json")
     parser.add_argument("--config", type=Path, default=ROOT / "config.toml")
     parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument("--json", action="store_true", help="终端输出完整 JSON")
     args = parser.parse_args()
     cfg = tomllib.loads(Path(args.config).read_text(encoding="utf-8"))
     top_k = int(args.top_k or cfg["experiment"]["top_k"])
     result = score(args.run, top_k, args.out)
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    if result.get("mode") and not args.json:
+        print(format_clean_summary(result))
+        print("评分文件", args.out or args.run / "score_summary.json")
+    else:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

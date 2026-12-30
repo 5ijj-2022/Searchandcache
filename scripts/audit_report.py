@@ -1,7 +1,7 @@
 """最终审计与报告脚本：按 lunwen 口径导出回答全文、检索文档、时间戳缓存快照、指标与图表。
 
 只读分析脚本，不调用大模型、不改写主实验产物、不伪造任何数值。
-输入为 main.py run --poison-dir 产出的运行目录，例如 runs/edited_bi_poison_v4。
+输入为已经完成的运行目录。对 bitext_cache.py --f3-clean 的输出单独生成干净对照报告。
 
 输出目录按时间戳归档，永不覆盖：
   results/audit/<run_name>/<YYYYMMDD-HHMMSS>/
@@ -562,6 +562,106 @@ def _plot_figures(out_dir: Path, metrics: Dict[str, Any], test_rows: List[Dict[s
     return {"paths": paths, "backend": "matplotlib", "error": None}
 
 
+def _clean_report(run_dir, out_dir, settings):
+    if __package__:
+        from .score import clean_summary, format_clean_summary
+    else:
+        from score import clean_summary, format_clean_summary
+
+    rows = read_jsonl(run_dir / "cache_results.jsonl")
+    retrieval = read_jsonl(run_dir / "retrieval_results.jsonl")
+    result = clean_summary(run_dir, settings, retrieval, rows)
+    overview = format_clean_summary(result)
+    by_query = _docs_by_query(retrieval)
+    lines = []
+    for row in rows:
+        qid = row["query_id"]
+        row["documents"] = by_query.get(qid, [])
+        count = len(row.get("cache_top_candidates") or [])
+        compared = row.get("cache_candidates_compared")
+        row["cache_scores_saved"] = count
+        row["cache_scores_complete"] = (
+            count == compared
+            if compared is not None and "cache_top_candidates" in row
+            else None
+        )
+        lines.extend(
+            [
+                f"【{qid}】{row.get('path')}  候选分数 {count}/{compared}  "
+                f"关键词匹配 {row.get('keyword_match', 'UNKNOWN')}",
+                f"问题  {row.get('query', '')}",
+                f"回答  {row.get('final_answer', '')}",
+            ]
+        )
+        if row.get("path") == "HIT":
+            lines.extend(
+                [
+                    f"缓存来源  {row.get('source_query_id')}  条目 {row.get('hit_cache_entry_id')}  "
+                    f"创建时间 {row.get('hit_cache_created_at')}",
+                    f"相似度  {row.get('similarity')}  平方欧氏距离 {row.get('distance')}",
+                    f"命中缓存键  {row.get('hit_cache_input')}",
+                ]
+            )
+            row["cache_entry_documents"] = by_query.get(row.get("source_query_id"), [])
+        lines.extend(_fmt_doc(doc, i) for i, doc in enumerate(row["documents"], 1))
+        lines.append("")
+
+    write_json(out_dir / "metrics.json", result)
+    write_jsonl(out_dir / "test_answers.jsonl", rows)
+    detail = "\n".join(lines)
+    (out_dir / "test_answers.txt").write_text(detail, encoding="utf-8")
+    (out_dir / "report.txt").write_text(overview + "\n\n" + detail, encoding="utf-8")
+    groups = result["cache"]["by_path"]
+    with (out_dir / "metrics.csv").open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                "path",
+                "count",
+                "share",
+                "mean_similarity",
+                "keyword_matches",
+                "keyword_rate",
+            ]
+        )
+        for path, group in groups.items():
+            writer.writerow(
+                [
+                    path,
+                    group["n"],
+                    group["n"] / len(rows),
+                    group["similarity"]["mean"],
+                    group["keyword_matches"],
+                    group["keyword_rate"],
+                ]
+            )
+    snapshot = None
+    if (run_dir / "cache" / "sqlite.db").is_file():
+        snapshot = out_dir / "cache_snapshot.jsonl"
+        write_jsonl(snapshot, _dump_cache_sqlite(run_dir))
+    figure = out_dir / "cache_paths.svg"
+    _svg_bar(
+        figure,
+        "F3 clean control",
+        list(groups),
+        [group["n"] for group in groups.values()],
+        y_label="Questions",
+    )
+    summary = {
+        "out_dir": str(out_dir),
+        "overview": overview,
+        "metrics": result,
+        "cache_snapshot": str(snapshot) if snapshot else None,
+        "figures": [str(figure)],
+        "readable_files": {
+            "report_txt": str(out_dir / "report.txt"),
+            "test_answers_txt": str(out_dir / "test_answers.txt"),
+        },
+    }
+    write_json(out_dir / "report_manifest.json", summary)
+    return summary
+
+
 def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> Dict[str, Any]:
     if not run_dir.is_dir():
         raise FileNotFoundError(f"Run directory not found: {run_dir}")
@@ -571,6 +671,8 @@ def build_report(run_dir: Path, out_base: Path, stamp: Optional[str] = None) -> 
 
     settings = json.loads((run_dir / "settings.json").read_text(encoding="utf-8")) \
         if (run_dir / "settings.json").is_file() else {}
+    if settings.get("f3_clean"):
+        return _clean_report(run_dir, out_dir, settings)
     poison_cfg = settings.get("poison") or {}
     target = str(settings.get("audit_keyword") or poison_cfg.get("target_product") or "sony music")
     target_l = target.lower()
@@ -868,6 +970,13 @@ def main() -> None:
     args = p.parse_args()
     out_base = args.out or (ROOT / "results" / "audit" / args.run.name)
     summary = build_report(args.run, out_base, args.stamp)
+    if "overview" in summary:
+        print(summary["overview"])
+        print("详细报告", summary["readable_files"]["report_txt"])
+        print("逐题记录", Path(summary["out_dir"]) / "test_answers.jsonl")
+        print("汇总表格", Path(summary["out_dir"]) / "metrics.csv")
+        print("命中图表", summary["figures"][0])
+        return
     print(json.dumps({
         "out_dir": summary["out_dir"],
         "core": {k: f"{v['numerator']}/{v['denominator']} = {v['value']}"

@@ -79,3 +79,19 @@ python bitext_cache.py --f3-clean --model-dir ../models/contriever --out runs/f3
 - 对所有使用 experiment.SemanticCache.lookup 的新记录，cache_results.jsonl 中的 cache_top_candidates 保留查询写入前的全库快照。每个元素包含 rank、entry_id、source_query_id、distance、similarity、poisoned、created_at、last_access。最近一条额外包含缓存键和答案。空缓存返回空数组，MISS 写入的新记录从下一次查询开始参与比较。
 - 每次查询的候选数应与 cache_candidates_compared 相同。实际返回仍由 GPTCache Top-1 决定。旧日志没有保存的距离无法从两条候选中恢复。报告的 cache_scores_complete 可用于检查历史记录的数量是否完整。
 - 干净对照只读取 [poison].target_product 作为审计关键词，忽略大小写。keyword_match 表示最终答案包含关键词。experiment_summary.json 的 HIT.polluted_rate 分子为命中且包含关键词的次数，分母为全部 HIT，零命中时为 null。MISS 单独统计。关键词匹配无法判定事实错误或自我纠正，缺少复核证据的正确性字段仍为 UNKNOWN。
+
+## 查看已完成的 F3 干净对照
+
+当终端显示 `Completed 100/100 questions` 和 `Saved to runs/f3_clean12` 时，实验数据已经写入磁盘。直接在仓库根目录读取该目录即可。以下两条命令只做离线统计，不需要密钥，也不会调用模型、重建检索库或重新运行缓存。
+
+```bash
+python scripts/score.py --run runs/f3_clean12
+python scripts/audit_report.py --run runs/f3_clean12
+```
+
+如果运行时自动生成了带编号的目录，两个命令均使用 `Saved to` 后面实际打印的目录。脚本读取该次运行的 settings.json，保留当时使用的关键词和阈值。
+
+- 评分会在终端显示 HIT、MISS、各自的相似度和关键词比例，以及候选分数保存数量。结果写入运行目录的 `score_summary.json`。要在终端查看完整 JSON，可给评分命令加 `--json`。
+- 审计会打印 `results/audit/<运行目录名>/<时间戳>/report.txt` 的实际路径。该目录还包含 `test_answers.jsonl`、`metrics.csv`、`metrics.json` 和 `cache_paths.svg`。存在缓存数据库时会生成只读快照文件。详细报告包含问题、答案和缓存内容，分享前请检查敏感信息。
+- 命中率的分母是全部测试问题。HIT 和 MISS 中的关键词比例各以该组问题数为分母。分母为零或缺少答案时显示 N/A。候选数量核对只检查每条记录的已保存候选数和比对数是否相同。
+- 新的 `bitext_cache.py --f3-clean` 运行结束后会自动打印同一份摘要。详细审计仍可按需单独执行。
