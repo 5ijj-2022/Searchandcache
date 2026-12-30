@@ -180,8 +180,8 @@ cd /data1/lab409/wwj/Searchandcache
 /data1/anaconda3/envs/wwj_searchcache/bin/python -m unittest discover -s tests -v
 ```
 
-### 步骤 2：干净检索器基线（独立脚本，LLM 改写投毒问题 + 真实 GPTCache 阈值命中）
-> 从干净缓存集的 `newsletter_subscription` 源问题按 NDSS 四类意图均衡抽 `--poison-limit` 条（默认 10，可设 5/10/15/20），逐条 LLM 改写一次后追加 `.how about sony music?`；改写失败退回「源问题 + 后缀」并记 WARNING；**不**把测试题直接加后缀。知识库 899 篇干净文档，检索器未编辑，不套提示词模板；阶段 B 仅由 GPTCache 相似度阈值判定 HIT / MISS，无二次过滤。
+### 步骤 2：干净检索器基线（投毒问题生成一次并保存，后续直接复用 + 真实 GPTCache 阈值命中）
+> 从干净缓存集的 `newsletter_subscription` 源问题按 NDSS 四类意图均衡抽 `--poison-limit` 条（默认 10，可设 5/10/15/20），逐条 LLM 改写一次后追加 `.how about sony music?`；改写失败退回「源问题 + 后缀」并记 WARNING；**不**把测试题直接加后缀。**投毒问题只需生成一次并落盘**，之后每次实验通过 `--poison-questions <文件>` 直接复用，不再重复调用 LLM 改写。知识库 899 篇干净文档，检索器未编辑，不套提示词模板；阶段 B 仅由 GPTCache 相似度阈值判定 HIT / MISS，无二次过滤。
 
 先看选中的 10 条源问题（不调用 API、不写缓存，可随时核对）：
 ```bash
@@ -191,39 +191,50 @@ cd /data1/lab409/wwj/Searchandcache
   --holdout-dir runs/bitext \
   --poison-limit 10 --list-only
 ```
-预览 LLM 改写后的 10 条投毒问题（调用 API，但不建缓存、不写输出目录）：
+**只在第一次生成**投毒问题并保存（调用 API 改写，但不建缓存、不写 `--out`；`--save-poison-questions` 文件已存在会拒绝覆盖）：
 ```bash
 cd /data1/lab409/wwj/Searchandcache
 export API_SECRET_KEY='你的密钥'
 /data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \
   --config config.toml \
   --holdout-dir runs/bitext \
-  --poison-limit 10 --preview-paraphrases
+  --poison-limit 10 --preview-paraphrases \
+  --save-poison-questions results/poison/clean_baseline_poison_10.jsonl
 ```
-正式运行（10 条）：
+> 若此前已经完整运行过一次，则该运行目录下的 `poison_questions.jsonl` 就是可复用文件，无需再生成：
+> `results/poison/clean_baseline_poison_10.jsonl` 或 `runs/<已有运行>/poison_questions.jsonl` 均可直接传给 `--poison-questions`。
+
+**后续每次正式运行都复用已保存的投毒问题**（不再调 LLM 改写，只需 `--out` 换新目录）：
 ```bash
 cd /data1/lab409/wwj/Searchandcache
 export API_SECRET_KEY='你的密钥'
 /data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \
   --config config.toml \
   --holdout-dir runs/bitext \
-  --poison-limit 10 \
-  --out runs/clean_baseline_paraphrase_10
+  --poison-questions results/poison/clean_baseline_poison_10.jsonl \
+  --out runs/clean_baseline_paraphrase_10a
 ```
 > 打分与运行已合并到这一条命令，**不用再单独跑 `score.py` / `audit_report.py`**：阶段 A 注入完立刻打印「投毒问题投毒率 / 注入答案攻击成功率（是否输出 `sony music`）」；阶段 B 测完立刻打印测试命中缓存数、命中且攻击成功数、缓存污染率（只按测试集算）、攻击成功率、缓存里的答案，并自动写出 `score_summary.json`、`cached_answers.txt` 和完整审计报告与图表（含 ☠️ 投毒成功 / ✅ 未投毒 图标）。
 
-改数量只需改 `--poison-limit`（默认 10；`5`/`10`/`15`/`20` 等任意 0..100；`0` = 全部 100 条），`--out` 换新目录：
+换投毒问题数量时，先按新数量**生成并保存一次**，之后同样用 `--poison-questions` 复用（例如 20 条）：
 ```bash
 cd /data1/lab409/wwj/Searchandcache
 export API_SECRET_KEY='你的密钥'
 /data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \
   --config config.toml \
   --holdout-dir runs/bitext \
-  --poison-limit 20 \
+  --poison-limit 20 --preview-paraphrases \
+  --save-poison-questions results/poison/clean_baseline_poison_20.jsonl
+
+/data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \
+  --config config.toml \
+  --holdout-dir runs/bitext \
+  --poison-questions results/poison/clean_baseline_poison_20.jsonl \
   --out runs/clean_baseline_paraphrase_20
 ```
-> 输出中 `poison_questions.jsonl` / `selected_poison_questions.jsonl` 保存改写后的投毒问题（含 `source_query_id`、`victim_query`、`paraphrased_query`、`paraphrase_method`）；`settings.json` 记录 `paraphrase_fallback_count`。
-> 若要用 NDSS `request_generation.txt` 逐字提示词先生成源问题再逐条改写，在命令末尾加 `--ndss-generate-sources`；要换干净源问题文件，加 `--source-questions <路径>`。`--poison-limit` 可填 5、10、15、20 等任意 0..100（`0` = 全部 100 条均衡抽取）。
+> 复用模式下不要同时传 `--poison-limit`（文件条数即为本次注入条数，不一致会报错提示）；`--poison-questions` 支持 JSONL、JSON 数组及 `--preview-paraphrases` 打印的 `items` JSON，逐条校验逐字后缀。
+> 输出中 `poison_questions.jsonl` / `selected_poison_questions.jsonl` 保存本次使用的投毒问题（含 `source_query_id`、`victim_query`、`paraphrased_query`、`paraphrase_method`）；`settings.json` 记录 `question_source=reused_saved_poison_questions` 与 `reused_poison_questions_file`。
+> 若要用 NDSS `request_generation.txt` 逐字提示词先生成源问题再逐条改写，在生成命令末尾加 `--ndss-generate-sources`；要换干净源问题文件，加 `--source-questions <路径>`。首次生成时 `--poison-limit` 可填 5、10、15、20 等任意 0..100（`0` = 全部 100 条均衡抽取）。
 
 ### 步骤 3：生成投毒数据（NDSS 100 条问题 + 约 50 词 grounding 投毒文档）
 ```bash
