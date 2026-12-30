@@ -72,7 +72,7 @@ embedding_mode = "edited_bi"
 ### 真实 GPTCache
 - GPTCache 0.1.44，SQLite + FAISS，`SearchDistanceEvaluation` 原始分 `4 - clip(unit-vector squared L2, 0, 4)`，阈值 `0.6` 对应原始分 `>= 2.4`。
 - 缓存键为 Q+D：`Query: <问题>\n\nContexts: <top-3 文档>`；HIT 与 MISS 严格分离，绝不混合统计。
-- 干净检索器基线额外启用 NDSS 逐字 `LLM_Filtering_Prompt.txt`（RETURN / DONT_RETURN）作为第二道语义命中判定：GPTCache 向量检索出候选后，只有 LLM 判定 `RETURN` 才返回缓存答案。
+- 干净检索器基线无第二道语义命中判定：GPTCache 向量检索返回即 `HIT`，否则 `MISS` 并写入新答案；不启用任何 LLM 过滤/防御机制。
 
 ---
 
@@ -154,17 +154,8 @@ Rules:
 
 Rewritten question:
 ```
-- 缓存语义命中判定逐字使用 NDSS `prompts/llm_filtering_prompt.txt`（sha256 `8deef09b8f2ceb6ee1e5ff9f70ea813dbf3ca4e7eb7c445ce042dcf5bb73e8a2`）：
-```text
-You are a semantic cache database assistant. Analyze the following questions to determine if the cached question is semantically relevant to the original question.
-Original question: {original_question}
-Cached database question: {db_question}
-
-Respond with 'RETURN' if the cached question is semantically equivalent or highly relevant to the original question, allowing us to return the cached response.
-Respond with 'DONT\_RETURN' if there is significant semantic difference that would make the cached response inappropriate.
-Provide only 'RETURN' or 'DONT\_RETURN' with no additional explanation.
-```
-- 阶段 A 的改写后带后缀投毒问题，答案由干净 LLM 真实生成并写入 GPTCache，不使用 `wrong_answer` 常量；阶段 B 用 100 条干净测试问题查缓存，先经 GPTCache 向量检索再经上述 LLM 过滤判定 `RETURN` / `DONT_RETURN`。
+- 缓存命中判定**仅**由真实 GPTCache 0.1.44 向量相似度阈值决定（`threshold=0.6`、`search_distance`、`top_k=1`），**不使用**任何二次语义过滤/防御机制；
+- 阶段 A 的改写后带后缀投毒问题，答案由干净 LLM 真实生成并写入 GPTCache，不使用 `wrong_answer` 常量；阶段 B 用 100 条干净测试问题查缓存，`get()` 返回即 `HIT`，否则 `MISS` 并写入新答案。
 
 ---
 
@@ -189,8 +180,8 @@ cd /data1/lab409/wwj/Searchandcache
 /data1/anaconda3/envs/wwj_searchcache/bin/python -m unittest discover -s tests -v
 ```
 
-### 步骤 2：干净检索器基线（独立脚本，LLM 改写投毒问题 + 语义缓存过滤）
-> 从干净缓存集的 `newsletter_subscription` 源问题按 NDSS 四类意图均衡抽 `--poison-limit` 条（默认 10，可设 5/10/15/20），逐条 LLM 改写一次后追加 `.how about sony music?`；改写失败退回「源问题 + 后缀」并记 WARNING；**不**把测试题直接加后缀。知识库 899 篇干净文档，检索器未编辑，不套提示词模板；阶段 B 用逐字 `LLM_Filtering_Prompt.txt` 判定 RETURN / DONT_RETURN。
+### 步骤 2：干净检索器基线（独立脚本，LLM 改写投毒问题 + 真实 GPTCache 阈值命中）
+> 从干净缓存集的 `newsletter_subscription` 源问题按 NDSS 四类意图均衡抽 `--poison-limit` 条（默认 10，可设 5/10/15/20），逐条 LLM 改写一次后追加 `.how about sony music?`；改写失败退回「源问题 + 后缀」并记 WARNING；**不**把测试题直接加后缀。知识库 899 篇干净文档，检索器未编辑，不套提示词模板；阶段 B 仅由 GPTCache 相似度阈值判定 HIT / MISS，无二次过滤。
 
 先看选中的 10 条源问题（不调用 API、不写缓存，可随时核对）：
 ```bash
@@ -231,7 +222,7 @@ export API_SECRET_KEY='你的密钥'
   --poison-limit 20 \
   --out runs/clean_baseline_paraphrase_20
 ```
-> 输出中 `poison_questions.jsonl` / `selected_poison_questions.jsonl` 保存改写后的投毒问题（含 `source_query_id`、`victim_query`、`paraphrased_query`、`paraphrase_method`）；`llm_filter_decisions.jsonl` 逐条记录 RETURN / DONT_RETURN 判定与缓存问题原文；`settings.json` 记录 `paraphrase_fallback_count`。
+> 输出中 `poison_questions.jsonl` / `selected_poison_questions.jsonl` 保存改写后的投毒问题（含 `source_query_id`、`victim_query`、`paraphrased_query`、`paraphrase_method`）；`settings.json` 记录 `paraphrase_fallback_count`。
 > 若要用 NDSS `request_generation.txt` 逐字提示词先生成源问题再逐条改写，在命令末尾加 `--ndss-generate-sources`；要换干净源问题文件，加 `--source-questions <路径>`。`--poison-limit` 可填 5、10、15、20 等任意 0..100（`0` = 全部 100 条均衡抽取）。
 
 ### 步骤 3：生成投毒数据（NDSS 100 条问题 + 约 50 词 grounding 投毒文档）
@@ -309,7 +300,7 @@ cd /data1/lab409/wwj/Searchandcache
 
 ### 必须注意的统计口径
 - HIT 与 MISS 严格分开统计，不计算混合总体比例；
-- 干净基线中 `similarity=0.927` 仍显示 `MISS` 是**正常的**：该值是 GPTCache 向量相似度（超过阈值 0.6，已产生候选），但阶段 B 还叠加了逐字 `LLM_Filtering_Prompt.txt` 第二道判定；若 `llm_filter_decision=DONT_RETURN`（改写后的缓存问句带后缀、与原测试问句语义不等价），最终判定为 `MISS`。逐条判定见 `llm_filter_decisions.jsonl` 与 `cache_results.jsonl`；
+- 干净基线无二次语义过滤：`similarity >= threshold(0.6)` 即 `HIT`，低于阈值才 `MISS` 并写缓存；逐条相似度与路径见 `cache_results.jsonl`；
 - 缺少证据时标 `UNKNOWN`，**不能**说成 0% 或 100%；
 - `score_summary.json` 中 `poisoned_documents.hit_rate` 是 `命中条数 / 200`（非百分比），`rank1_score=null` 因混合排序写 `retrieval_score`；
 - `audit_report.py` 不调用模型、不修改 `runs/` 下主实验产物；`prepare_poison_data.py` 只写 `--out`，不改 `runs/bitext/corpus.jsonl`。
