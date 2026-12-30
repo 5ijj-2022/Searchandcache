@@ -170,6 +170,20 @@ def score(run_dir: Path, top_k: int, out: Path | None = None) -> Dict[str, Any]:
             "target_keyword_in_hit_answer": len(keyword_hits),
             "target_keyword_rate_of_hits": round(len(keyword_hits) / len(hit_rows), 6)
             if hit_rows else None,
+            "cache_poison_rate": round(len(keyword_hits) / len(hit_rows), 6)
+            if hit_rows else None,
+            "cache_poison_rate_definition": (
+                "命中缓存且返回错误答案（含 target_product）的测试问题数 / 测试命中缓存数"
+            ),
+        },
+        "cache_comparison": {
+            "strategy": settings.get("cache_strategy"),
+            "comparison_basis": settings.get("cache_comparison_basis"),
+            "candidates_compared": sorted({
+                int(r["cache_candidates_compared"])
+                for r in test_rows
+                if r.get("cache_candidates_compared") is not None
+            }),
         },
         "correction_by_path": {
             path: summary.get(path, {"n": 0})
