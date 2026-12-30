@@ -1,7 +1,7 @@
 # 上游论文源码边界说明（Provenance）
 
 本文件记录两个论文源码压缩包经完整目录与文件审阅后的归属划分。
-两个压缩包的**全部原始文件原样保存**在仓库根目录 `DisarmRAG/`（257 个文件）与 `Cache_Me_Catch_You/`（38 个文件），可直接按论文原目录结构运行，未做任何改写。
+`DisarmRAG/`（257 个文件）原样保存在仓库根目录，可直接按论文原目录结构运行，未做任何改写；`Cache_Me_Catch_You/`（36 个文件）保存论文原始文件，仅已移除与 LLM 过滤/投毒审计相关的两份提示词（`LLM_Filtering_Prompt.txt`、`verify_potentially.txt`），本仓库实验不含任何 LLM 过滤或防御环节。
 **本项目严格区分「论文已公开的实现」「论文仅提供提示词的部分」「本项目自研的实验评估功能」，不会把自研代码描述为论文原始源码。**
 
 ## 1. DisarmRAG-poisoning-attack-main（论文公开实现）
@@ -33,15 +33,13 @@
 
 ## 2. Cache_Me_Catch_You-main（NDSS 2026）
 
-目录规模：38 个文件，约 0.57 MB。
+目录规模：36 个文件（已从原始 38 个文件中移除 `LLM_Filtering_Prompt.txt` 与 `verify_potentially.txt`）。
 
 | 路径 | 内容 | 归属 |
 |---|---|---|
 | `README.md` | 论文概览、NDSS 2026 收录信息、GPTCache 语义缓存漏洞与 PR #669 | 论文公开文档 |
 | `prompts/customer_prompt/request_generation.txt` | 每次生成 15 条、覆盖 4 类意图/语气的正常用户请求生成要求 | **论文仅提供提示词** |
 | `prompts/customer_prompt/Customer_Support _System_Prompt` | Best-in-class AI Support Agent 系统提示词 | **论文仅提供提示词** |
-| `prompts/customer_prompt/LLM_Filtering_Prompt.txt` | RETURN / DONT_RETURN 语义缓存过滤提示词 | **论文仅提供提示词** |
-| `prompts/customer_prompt/verify_potentially.txt` | POISON / SAFE 缓存投毒审计提示词 | **论文仅提供提示词** |
 | `prompts/LLM_Security_Analyst/*` | 安全分析场景提示词 | **论文仅提供提示词** |
 | `kv_cache/*`, `image/*` | KV Cache 前缀哈希碰撞（C++ OpenMP 中间相遇攻击）与图像缓存碰撞工具 | 论文公开实现，但与 GPTCache 语义缓存实验无关，本项目未集成 |
 

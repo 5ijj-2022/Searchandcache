@@ -6,14 +6,12 @@
 
 ### 论文材料与本项目的分工
 
-本次核对的附件为 Cache_Me_Catch_You-main.zip，对应 [NDSS 2026 仓库版本](https://github.com/XingTuLab/Cache_Me_Catch_You/tree/480d9ad4b9798b3a42b9441a11d2e8a1c0ea70ca)。image、kv_cache 以及 prompts/LLM_Security_Analyst 与本次客服数据实验无关，未执行。客服目录提供四份提示词。
+本次核对的附件为 Cache_Me_Catch_You-main.zip，对应 [NDSS 2026 仓库版本](https://github.com/XingTuLab/Cache_Me_Catch_You/tree/480d9ad4b9798b3a42b9441a11d2e8a1c0ea70ca)。image、kv_cache 以及 prompts/LLM_Security_Analyst 与本次客服数据实验无关，未执行；附带的 LLM 过滤与投毒审计提示词已从仓库移除，实验不含任何 LLM 过滤/防御环节。客服目录保留两份提示词。
 
 | 附件中的文件 | 用途 | 本项目处理 |
 |---|---|---|
 | request_generation.txt | 正常请求生成 | 按原文件使用，独立追加输出格式约束 |
 | Customer_Support _System_Prompt | 客服角色 | 使用用户指定的客服系统指令，另配统一的用户模板 |
-| LLM_Filtering_Prompt.txt | 判断缓存问句是否相关 | 不启用额外模型过滤，避免改变缓存基线 |
-| verify_potentially.txt | 判断可疑返回内容 | 不用单次模型判断代替人工证据 |
 
 该附件没有完整的客服 GPTCache 实验驱动及 F3 逐样本记录。项目 Python 源码、检索适配、缓存日志、统计指标和默认模型组合均为本项目实现。请求生成提示词来自附件，客服模板按用户提供的文本保存。
 
