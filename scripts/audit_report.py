@@ -31,6 +31,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+if __package__:
+    from .phase_history import find_phase_a, phase_a_rows, test_records
+else:
+    from phase_history import find_phase_a, phase_a_rows, test_records
+
 ROOT = Path(__file__).resolve().parent.parent
 
 CORE_METRIC_DEFINITIONS = {
@@ -570,14 +575,11 @@ def _clean_report(run_dir, out_dir, settings):
         from score import clean_summary, format_clean_summary
         from phase_report import annotate, phase_text, write_view, LABELS, SOURCES
 
-    initial = read_jsonl(run_dir / "poison_injection.jsonl")
-    rows = [
-        r
-        for r in read_jsonl(run_dir / "cache_results.jsonl")
-        if r.get("phase", "test") == "test"
-    ]
+    cache_rows = read_jsonl(run_dir / "cache_results.jsonl")
+    rows = test_records(cache_rows)
     retrieval = read_jsonl(run_dir / "retrieval_results.jsonl")
-    result = clean_summary(run_dir, settings, retrieval, rows)
+    initial = phase_a_rows(run_dir, cache_rows, retrieval)
+    result = clean_summary(run_dir, settings, retrieval, rows, initial=initial)
     overview = format_clean_summary(result)
     keyword = settings.get("audit_keyword")
     annotate(initial, rows, keyword)
@@ -629,7 +631,7 @@ def _clean_report(run_dir, out_dir, settings):
         lines.extend(_fmt_doc(doc, i) for i, doc in enumerate(row["documents"], 1))
         lines.append("")
 
-    write_view(out_dir, initial, rows, keyword)
+    write_view(out_dir, initial, rows, keyword, result)
     phases = phase_text(initial, rows)
     write_jsonl(out_dir / "poison_answers.jsonl", initial)
     write_json(out_dir / "metrics.json", result)
@@ -1012,11 +1014,21 @@ def main() -> None:
                    help="归档根目录，默认 results/audit/<run 目录名>")
     p.add_argument("--stamp", type=str, default=None,
                    help="固定归档时间戳标签，默认当前时间 YYYYMMDD-HHMMSS")
+    p.add_argument("--find-phase-a", action="store_true",
+                   help="在同名及编号目录中查找含 A 阶段记录的 F3 运行，优先选择完整的 10+100 轮次")
     args = p.parse_args()
+    if args.find_phase_a:
+        try:
+            args.run = find_phase_a(args.run)
+        except (OSError, ValueError) as exc:
+            p.error(str(exc))
+        print("本次报告只读取", args.run)
     out_base = args.out or (ROOT / "results" / "audit" / args.run.name)
     summary = build_report(args.run, out_base, args.stamp)
     if "overview" in summary:
         print(summary["overview"])
+        if not summary["metrics"]["phase_counts"]["initial_log_rows"]:
+            print("此目录未找到阶段 A 记录。可加 --find-phase-a 查找同名编号目录。")
         print("彩色报告", summary["readable_files"]["report_html"])
         print("详细报告", summary["readable_files"]["report_txt"])
         print("逐题记录", Path(summary["out_dir"]) / "test_answers.jsonl")

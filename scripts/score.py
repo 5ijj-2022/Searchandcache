@@ -15,6 +15,11 @@ from pathlib import Path
 from statistics import mean
 from typing import Any, Dict, List
 
+if __package__:
+    from .phase_history import phase_a_rows, test_records
+else:
+    from phase_history import phase_a_rows, test_records
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -121,8 +126,11 @@ def first_lookup_count(rows):
     return count if type(count) is int and count >= 0 else "UNKNOWN"
 
 
-def clean_summary(run_dir, settings, retrieval, rows):
+def clean_summary(run_dir, settings, retrieval, rows, *, initial=None):
     """Summarize only the observed clean run, without a new model or cache lookup."""
+    if initial is None:
+        initial = phase_a_rows(run_dir, rows, retrieval)
+    rows = test_records(rows)
     if not rows:
         raise ValueError(f"{run_dir}/cache_results.jsonl 没有可用的缓存记录")
     ids = {row["query_id"] for row in rows}
@@ -152,12 +160,8 @@ def clean_summary(run_dir, settings, retrieval, rows):
         for r in rows
     )
     test_retrieval = [r for r in retrieval if r.get("phase", "test") == "test"]
-    ranking = score_retrieval(test_retrieval or retrieval, settings["top_k"])
-    injections = (
-        read_jsonl(run_dir / "poison_injection.jsonl")
-        if (run_dir / "poison_injection.jsonl").is_file()
-        else []
-    )
+    ranking = score_retrieval(test_retrieval, settings["top_k"])
+    injections = [r for r in initial if r.get("answer_source")]
     result = {
         "run_dir": str(run_dir),
         "mode": (
@@ -169,7 +173,8 @@ def clean_summary(run_dir, settings, retrieval, rows):
         "threshold": settings["threshold"],
         "audit_keyword": keyword,
         "phase_counts": {
-            "initial_log_rows": len(injections),
+            "initial_log_rows": len(initial),
+            "initial_answers": len(injections),
             "first_test_candidates": first_lookup_count(rows),
             "test_rows": len(rows),
         },
@@ -267,6 +272,9 @@ def format_clean_summary(result):
                 else "N/A"
             )
             lines.append(f"{path} 答案含关键词  {value}")
+    phases = result["phase_counts"]
+    if phases["initial_log_rows"] != phases["initial_answers"]:
+        lines.append(f"阶段 A 记录 {phases['initial_log_rows']} 条，找到回答 {phases['initial_answers']} 条，其余为 UNKNOWN")
     poison = result.get("poison")
     if poison:
         def _pct(value):

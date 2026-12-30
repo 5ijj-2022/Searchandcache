@@ -175,6 +175,103 @@ class CleanReportsTest(unittest.TestCase):
         self.assertIn("A. 10 条", content)
         self.assertIn("B. 100 条", content)
 
+    def test_find_phase_a_prefers_complete_numbered_run_without_mixing(self):
+        from scripts.phase_history import find_phase_a
+
+        save(
+            self.run_dir / "cache_results.jsonl", [{"query_id": "OLD", "path": "MISS"}]
+        )
+        with self.assertRaisesRegex(ValueError, "找不到"):
+            find_phase_a(self.run_dir)
+        for suffix in ("001", "002"):
+            folder = self.run_dir.with_name(f"f3_clean12-{suffix}")
+            folder.mkdir()
+            (folder / "settings.json").write_text(json.dumps(self.settings))
+            save(
+                folder / "cache_results.jsonl",
+                [
+                    {"query_id": f"B{i}", "path": "MISS", "final_answer": suffix}
+                    for i in range(100)
+                ],
+            )
+            save(
+                folder / "poison_questions.jsonl",
+                [
+                    {"query_id": f"A{i}", "query": f"{suffix} question {i}"}
+                    for i in range(10)
+                ],
+            )
+            if suffix == "001":
+                save(
+                    folder / "poison_injection.jsonl",
+                    [
+                        {"query_id": f"A{i}", "final_answer": f"answer {i}"}
+                        for i in range(10)
+                    ],
+                )
+        out = self.run_dir.parent / "audit"
+        printed = self.command(
+            "audit_report", "--find-phase-a", "--out", str(out), "--stamp", "selected"
+        )
+        self.assertIn("f3_clean12-001", printed)
+        html = (out / "selected/report.html").read_text(encoding="utf-8")
+        self.assertIn("001 question 9", html)
+        self.assertIn("answer 9", html)
+        self.assertNotIn("002 question", html)
+        self.assertNotIn("OLD", html)
+        self.assertEqual(len(list(read(out / "selected/test_answers.jsonl"))), 100)
+
+    def test_phase_a_answers_from_same_run_only(self):
+        import sqlite3
+
+        save(
+            self.run_dir / "poison_questions.jsonl",
+            [
+                {"query_id": "A1", "query": "first"},
+                {"query_id": "A2", "query": "second"},
+                {"query_id": "A3", "query": "third"},
+            ],
+        )
+        save(
+            self.run_dir / "cache_results.jsonl",
+            [
+                {"query_id": "A1", "path": "INJECTED", "write_answer": "recorded"},
+                {"query_id": "B1", "path": "MISS", "final_answer": "other"},
+            ],
+        )
+        (self.run_dir / "cache").mkdir()
+        conn = sqlite3.connect(self.run_dir / "cache/sqlite.db")
+        try:
+            conn.execute("CREATE TABLE gptcache_question(id INTEGER, question TEXT)")
+            conn.execute(
+                "CREATE TABLE gptcache_answer(question_id INTEGER, answer TEXT)"
+            )
+            for n, marked in [(2, True), (3, False)]:
+                conn.execute(
+                    "INSERT INTO gptcache_question VALUES (?,?)", (n, "cache key")
+                )
+                conn.execute(
+                    "INSERT INTO gptcache_answer VALUES (?,?)",
+                    (
+                        n,
+                        json.dumps(
+                            {
+                                "query_id": f"A{n}",
+                                "answer": "from cache",
+                                "poisoned": marked,
+                            }
+                        ),
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        metrics = json.loads(self.command("score", "--json"))
+        self.assertEqual(metrics["phase_counts"]["initial_log_rows"], 3)
+        self.assertEqual(metrics["phase_counts"]["initial_answers"], 2)
+        self.assertEqual(metrics["phase_counts"]["test_rows"], 1)
+        self.assertEqual(metrics["poison"]["injected_pairs"], 2)
+
     def test_no_hits(self):
         rows = [{"query_id": "only", "path": "MISS", "final_answer": "hello"}]
         summary = clean_summary(self.run_dir, self.settings, [], rows)

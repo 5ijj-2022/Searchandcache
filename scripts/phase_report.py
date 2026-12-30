@@ -112,7 +112,7 @@ def _chart(initial, tests):
     return "".join(parts) + "</svg>"
 
 
-def write_view(out, initial, tests, keyword):
+def write_view(out, initial, tests, keyword, result):
     chart = _chart(initial, tests)
     (out / "answer_status.svg").write_text(chart, encoding="utf-8")
     parts = [
@@ -127,6 +127,16 @@ article:target{outline:3px solid #4286c6}a{color:#17559a}p{white-space:pre-wrap;
 svg{width:100%}h2{margin-top:32px}#only-a:checked~article.other{display:none}label{cursor:pointer}article{break-inside:avoid}
 </style><main><h1>F3 缓存问答审计</h1>"""
     ]
+    phases = result["phase_counts"]
+    parts.append(
+        f"<p>运行目录　<b>{escape(result['run_dir'])}</b></p>"
+        f"<section><b>阶段 A 记录 {len(initial)} 条　找到回答 {phases['initial_answers']} 条</b>"
+        f"<p>首条 B 阶段测试时的缓存向量数　{phases['first_test_candidates']}</p></section>"
+    )
+    if not initial:
+        parts.append(
+            "<p>本目录没有阶段 A 的问答证据。请核对运行目录，尤其是带编号的同名目录。</p>"
+        )
     parts.append(
         f"<p>按关键词「{escape(keyword or 'UNKNOWN')}」判断。绿色 √ 表示未匹配，红色 × 表示匹配，灰色表示证据不足。此标记不能证明回答的事实正误。</p>"
     )
@@ -158,6 +168,13 @@ svg{width:100%}h2{margin-top:32px}#only-a:checked~article.other{display:none}lab
             parts.append(
                 f'<article id="{letter}{i}" class="{category}"><b>{qid}</b>　<strong style="color:{COLORS[status]}">{LABELS[status]}</strong>'
             )
+            if letter == "a":
+                source = row.get("answer_source")
+                parts.append(
+                    f"<small>　回答来源 {escape(source)}</small>"
+                    if source
+                    else "<small>　未找到回答记录</small>"
+                )
             if letter == "b":
                 origin = row["cache_origin"]
                 parts.append("　" + SOURCES[origin])
