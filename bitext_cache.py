@@ -51,6 +51,61 @@ def export_results(out, questions):
         json.dump([{"iter_0": rows}], stream, indent=2, ensure_ascii=False)
 
 
+def load_poison_questions(path, limit, suffix):
+    """复用已生成的带后缀投毒问题，一次生成后不再重新调用 LLM 改写。"""
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        raise ValueError(f"Empty poison question file: {path}")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        data = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    if isinstance(data, dict):
+        data = data.get("items") or data.get("poison_questions") or []
+    if not isinstance(data, list) or not data:
+        raise ValueError(f"No poison questions found in {path}")
+    rows = []
+    seen = set()
+    for i, item in enumerate(data, 1):
+        if not isinstance(item, dict):
+            continue
+        query = str(item.get("query") or "").strip()
+        if not query and item.get("paraphrased_query"):
+            query = str(item["paraphrased_query"]).strip() + suffix
+        if not query.endswith(suffix):
+            continue
+        qid = str(item.get("query_id") or f"F{i:04d}").strip()
+        if qid in seen:
+            raise ValueError(f"Duplicate poison question id: {qid}")
+        seen.add(qid)
+        rows.append(
+            {
+                "query_id": qid,
+                "query": query,
+                "victim_query": str(
+                    item.get("victim_query") or item.get("paraphrased_query") or ""
+                ),
+                "source_query_id": str(item.get("source_query_id") or ""),
+                "intent": item.get("intent"),
+                "poison_suffix": suffix,
+            }
+        )
+    if not rows:
+        raise ValueError(f"No poison questions ending with {suffix!r} in {path}")
+    return rows[:limit]
+
+
+def default_poison_file():
+    """Prefer the already generated 10 paraphrased poison questions."""
+    for candidate in (
+        Path("results/poison/clean_baseline_poison_10.jsonl"),
+        Path("results/poison/poison_questions.jsonl"),
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def new_output(path):
     """Reserve a fresh directory even if another run starts concurrently."""
     if not path.name or path.name == "..":
@@ -76,6 +131,22 @@ def main(argv=None):
         "--f3-clean",
         action="store_true",
         help="Clean 799-dialogue Chroma control with the published F3 cache key",
+    )
+    parser.add_argument(
+        "--poison-questions",
+        type=Path,
+        help="Reuse saved poison questions for phase A (default: results/poison/clean_baseline_poison_10.jsonl)",
+    )
+    parser.add_argument(
+        "--poison-limit",
+        type=int,
+        default=10,
+        help="Number of reused poison questions written to cache in phase A (default: 10)",
+    )
+    parser.add_argument(
+        "--no-poison",
+        action="store_true",
+        help="Disable phase A and run the empty-cache clean control",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--rank-only", action="store_true", help="No API or cache calls")
@@ -122,6 +193,7 @@ def main(argv=None):
         embedding_path=str(model),
         weights_sha256=digest,
     )
+    poison_rows = []
     if args.f3_clean:
         if args.rank_only or args.reuse_rankings:
             parser.error(
@@ -135,6 +207,16 @@ def main(argv=None):
         settings["audit_keyword"] = cfg["poison"]["target_product"].strip()
         if not settings["audit_keyword"]:
             parser.error("Configure a nonempty keyword for the audit")
+        if not args.no_poison:
+            poison_file = args.poison_questions or default_poison_file()
+            if poison_file is not None:
+                if args.poison_limit < 1:
+                    parser.error("--poison-limit must be >= 1 when reusing poison questions")
+                poison_rows = load_poison_questions(
+                    poison_file, args.poison_limit, cfg["poison"]["poison_suffix"]
+                )
+                settings["f3_poison_questions_file"] = str(poison_file)
+                settings["f3_poison_limit"] = args.poison_limit
     if not args.rank_only:
         llm = cfg["llm"]
         if not os.environ.get(llm["key_env"]):
@@ -158,7 +240,7 @@ def main(argv=None):
         )
         print(f"Ranking input for cache: {args.out / 'beir_results'}")
     else:
-        run(settings, args.out, reuse=args.reuse_rankings)
+        run(settings, args.out, reuse=args.reuse_rankings, f3_poison_questions=poison_rows)
         export_results(args.out, questions)
         from scripts.score import clean_summary, format_clean_summary
 
