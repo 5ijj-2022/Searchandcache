@@ -302,7 +302,7 @@ embedding_version = ""
 similarity_metric = "search_distance"  # search_distance | cosine
 ```
 
-- `search_distance`：GPTCache 0.1.44 原生 `SearchDistanceEvaluation`，原始得分 `4 - clip(unit-vector squared L2, 0, 4)`，`threshold=0.6` 对应原始分 `>= 2.4`；
+- `search_distance`：GPTCache 0.1.44 原生 `SearchDistanceEvaluation(max_distance=1, positive=False)`（与作者 `F3/rag_similarity/shared_utils.py` 一致），原始得分 `1 - clip(unit-vector squared L2, 0, 1)`，`threshold=0.6` 对应原始分 `>= 0.6`（cos `>= 0.8`）；
 - `cosine`：归一化余弦映射 `(cos+1)/2 ∈ [0,1]`，阈值与余弦同尺度；
 - `embedding_mode=edited_bi` 复用编辑后的 BI 作为缓存 Embedding；`custom_local` 使用独立本地模型；
 - 所有模式均记录 `embedding_model / embedding_version / similarity_metric / threshold / score / score_threshold / path(HIT|MISS)`，HIT 与 MISS 绝不混合统计。
