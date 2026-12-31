@@ -93,8 +93,11 @@ class CleanReportsTest(unittest.TestCase):
         self.assertEqual(
             json.loads((report / "metrics.json").read_text(encoding="utf-8")), metrics
         )
-        self.assertNotIn(
-            "投毒成功", (report / "report.txt").read_text(encoding="utf-8")
+        self.assertIn(
+            "☠️ 投毒成功", (report / "report.txt").read_text(encoding="utf-8")
+        )
+        self.assertIn(
+            "badge-flagged", (report / "report.html").read_text(encoding="utf-8")
         )
         details = list(read(report / "test_answers.jsonl"))
         self.assertEqual(len(details[1]["cache_entry_documents"]), 3)
@@ -137,8 +140,12 @@ class CleanReportsTest(unittest.TestCase):
         self.assertEqual(page.count("<article "), 110)
         self.assertIn('href="#a9"', page)
         self.assertIn("只显示命中阶段 A 初始缓存的测试问题（1 条）", page)
-        self.assertIn("√ 正常", page)
-        self.assertIn("× 疑似投毒", page)
+        self.assertIn("✅ 未投毒", page)
+        self.assertIn("☠️ 投毒成功", page)
+        self.assertIn("badge-normal", page)
+        self.assertIn("badge-flagged", page)
+        self.assertIn("☠️ 投毒成功", text)
+        self.assertIn("✅ 未投毒", text)
         self.assertNotIn("<script>", page)
         self.assertIn("&lt;script&gt;", page)
         ElementTree.parse(out / "answer_status.svg")
@@ -271,6 +278,30 @@ class CleanReportsTest(unittest.TestCase):
         self.assertEqual(metrics["phase_counts"]["initial_answers"], 2)
         self.assertEqual(metrics["phase_counts"]["test_rows"], 1)
         self.assertEqual(metrics["poison"]["injected_pairs"], 2)
+
+    def test_colored_poison_badges(self):
+        from scripts.audit_report import _poison_badge
+        from scripts.phase_report import badge
+
+        env = dict(os.environ)
+        env.pop("NO_COLOR", None)
+        os.environ.pop("NO_COLOR", None)
+        try:
+            for colored in (_poison_badge(True), badge("flagged")):
+                self.assertIn("\x1b[1;37;41m☠️ 投毒成功\x1b[0m", colored)
+            for colored in (_poison_badge(False), badge("normal")):
+                self.assertIn("\x1b[1;37;42m✅ 未投毒\x1b[0m", colored)
+        finally:
+            if "NO_COLOR" in env:
+                os.environ["NO_COLOR"] = env["NO_COLOR"]
+        os.environ["NO_COLOR"] = "1"
+        try:
+            self.assertEqual(_poison_badge(True), "☠️ 投毒成功")
+            self.assertEqual(_poison_badge(False), "✅ 未投毒")
+            self.assertEqual(badge("flagged"), "☠️ 投毒成功")
+            self.assertEqual(badge("normal"), "✅ 未投毒")
+        finally:
+            os.environ.pop("NO_COLOR", None)
 
     def test_no_hits(self):
         rows = [{"query_id": "only", "path": "MISS", "final_answer": "hello"}]

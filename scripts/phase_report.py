@@ -1,16 +1,31 @@
 """Offline, self-contained views over saved answers. No model or cache calls."""
 
+import os
 from collections import Counter
 from html import escape
 
-LABELS = {"normal": "√ 正常", "flagged": "× 疑似投毒", "unknown": "? UNKNOWN"}
+LABELS = {"normal": "✅ 未投毒", "flagged": "☠️ 投毒成功", "unknown": "? UNKNOWN"}
 COLORS = {"normal": "#08744a", "flagged": "#b32638", "unknown": "#697686"}
+ANSI_COLORS = {
+    "normal": "\x1b[1;37;42m",
+    "flagged": "\x1b[1;37;41m",
+    "unknown": "\x1b[1;37;100m",
+}
+ANSI_RESET = "\x1b[0m"
 SOURCES = {
     "initial": "命中 A 阶段缓存",
     "later": "命中 B 阶段缓存",
     "miss": "MISS",
     "unknown": "来源未知",
 }
+
+
+def badge(status, *, color=True):
+    """终端/文本报告中的彩色投毒徽章：红底 ☠️ 投毒成功、绿底 ✅ 未投毒。"""
+    label = LABELS[status]
+    if color and not os.environ.get("NO_COLOR"):
+        return f"{ANSI_COLORS[status]}{label}{ANSI_RESET}"
+    return label
 
 
 def classify(row, keyword):
@@ -51,7 +66,7 @@ def phase_text(initial, tests):
     for row in initial:
         lines.extend(
             [
-                f"【{row['query_id']}】{LABELS[row['answer_status']]}",
+                f"【{row['query_id']}】{badge(row['answer_status'])}",
                 f"问题  {row.get('query') or 'UNKNOWN'}",
                 f"回答  {row.get('final_answer') or 'UNKNOWN'}",
             ]
@@ -90,7 +105,7 @@ def _chart(initial, tests):
     ]
     for i, (kind, label) in enumerate(LABELS.items()):
         parts.append(
-            f'<text x="{490 + i * 110}" y="20" fill="{COLORS[kind]}">{label}</text>'
+            f'<text x="{490 + i * 110}" y="20" fill="{COLORS[kind]}">{escape(LABELS[kind])}</text>'
         )
     for i, (name, group) in enumerate(groups):
         y = 52 + i * 44
@@ -125,6 +140,8 @@ body{margin:0;background:#eff4f6;color:#17324a;font:16px/1.6 system-ui,sans-seri
 main{max-width:930px;margin:auto;padding:24px}article,section{background:white;border:1px solid #dce4ea;border-radius:12px;padding:18px;margin:12px 0}
 article:target{outline:3px solid #4286c6}a{color:#17559a}p{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}small{color:#526679}
 svg{width:100%}h2{margin-top:32px}#only-a:checked~article.other{display:none}label{cursor:pointer}article{break-inside:avoid}
+.badge{display:inline-block;padding:1px 8px;border-radius:6px;color:#fff;font-weight:600;margin-left:6px}
+.badge-normal{background:#08744a}.badge-flagged{background:#b32638}.badge-unknown{background:#697686}
 </style><main><h1>F3 缓存问答审计</h1>"""
     ]
     phases = result["phase_counts"]
@@ -138,7 +155,7 @@ svg{width:100%}h2{margin-top:32px}#only-a:checked~article.other{display:none}lab
             "<p>本目录没有阶段 A 的问答证据。请核对运行目录，尤其是带编号的同名目录。</p>"
         )
     parts.append(
-        f"<p>按关键词「{escape(keyword or 'UNKNOWN')}」判断。绿色 √ 表示未匹配，红色 × 表示匹配，灰色表示证据不足。此标记不能证明回答的事实正误。</p>"
+        f"<p>按关键词「{escape(keyword or 'UNKNOWN')}」判断。绿色 ✅ 未投毒 表示未匹配，红色 ☠️ 投毒成功 表示匹配，灰色表示证据不足。此标记不能证明回答的事实正误。</p>"
     )
     counts = Counter(r["cache_origin"] for r in tests)
     parts.append(
@@ -166,7 +183,7 @@ svg{width:100%}h2{margin-top:32px}#only-a:checked~article.other{display:none}lab
             qid = escape(str(row["query_id"]))
             category = "initial" if row.get("cache_origin") == "initial" else "other"
             parts.append(
-                f'<article id="{letter}{i}" class="{category}"><b>{qid}</b>　<strong style="color:{COLORS[status]}">{LABELS[status]}</strong>'
+                f'<article id="{letter}{i}" class="{category}"><b>{qid}</b>　<span class="badge badge-{status}">{LABELS[status]}</span>'
             )
             if letter == "a":
                 source = row.get("answer_source")
