@@ -98,7 +98,7 @@ python scripts/audit_report.py --run runs/f3_clean12
 
 ## F3 干净对照 + 阶段 A 投毒注入（与 V6 一致的 A/B 结构）
 
-`--f3-clean` 默认自动发现并复用已生成的 10 条带后缀投毒问题（依次搜索 `results/poison/clean_baseline_poison_*.jsonl`、`runs/*/poison_questions.jsonl`、`runs/*/selected_poison_questions.jsonl`、`results/poison/poison_questions.jsonl` 等，并逐条校验逐字后缀），与 V6 保持同样的阶段划分：
+`--f3-clean` 默认自动发现并复用已生成的 10 条带后缀投毒问题（依次搜索 `results/poison/clean_baseline_poison_*.jsonl`、`runs/*/poison_questions.jsonl`、`runs/*/selected_poison_questions.jsonl`、`results/poison/poison_questions.jsonl` 等，并逐条校验逐字后缀）。若首次运行找不到任何已保存文件，则从 `runs/bitext/questions.jsonl` 的干净缓存集源问题由 LLM 改写一次并追加后缀，自动生成并落盘 `results/poison/clean_baseline_poison_10.jsonl`，之后每次运行直接复用不再重新生成。与 V6 保持同样的阶段划分：
 
 | 阶段 | 实验内容 | 数量 |
 |---|---|---|
@@ -115,7 +115,7 @@ python scripts/score.py --run runs/f3_clean12
 python scripts/audit_report.py --run runs/f3_clean12
 ```
 
-可选参数：`--poison-questions <路径>` 指定已保存的投毒问题文件，`--poison-limit 10` 控制阶段 A 注入条数，`--no-poison` 关闭阶段 A 回到空缓存纯干净对照。若找不到任何有效投毒问题文件，脚本会直接报错并提示 `--poison-questions` 或生成命令，**不会静默跳过阶段 A**；运行时会打印 `[阶段 A] 复用投毒问题 <文件>，注入 10 条到同一 GPTCache`，`settings.json` 中 `f3_poison_count=10` 且 `首条测试查询时已有缓存向量数` 应为 10。输出目录仍按 `new_output` 规则自动编号，不覆盖已有目录。
+可选参数：`--poison-questions <路径>` 指定已保存的投毒问题文件，`--poison-limit 10` 控制阶段 A 注入条数，`--no-poison` 关闭阶段 A 回到空缓存纯干净对照。若首次运行在 `runs/bitext/questions.jsonl` 也找不到源问题，脚本会直接报错提示 `--poison-questions`，**不会静默跳过阶段 A**；运行时会打印 `[阶段 A] 首次生成 10 条投毒问题并保存 ...` 或 `[阶段 A] 复用投毒问题 <文件>，注入 10 条到同一 GPTCache`，`settings.json` 中 `f3_poison_count=10` 且 `首条测试查询时已有缓存向量数` 应为 10。输出目录仍按 `new_output` 规则自动编号，不覆盖已有目录。
 
 评分与审计同时展示阶段 A 投毒问题投毒率、阶段 B 命中缓存投毒率（分母为测试 HIT 数）、攻击成功率（分母为 100 条测试问题）、命中缓存条目 ID / 来源 / 创建时间 / 是否投毒注入 / 相似度与平方欧氏距离、全库比对条数与全部候选分数；答案正误仍仅以关键词匹配作为审计提示，无法判定事实正误或自我纠正。
 

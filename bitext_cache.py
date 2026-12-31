@@ -141,12 +141,52 @@ def default_poison_file(suffix):
     return None
 
 
-def resolve_poison_file(poison_questions_arg, suffix, no_poison, parser=None):
-    """Resolve phase A poison questions; never silently skip phase A."""
+def generate_and_save_poison_questions(
+    source_file, save_path, limit, suffix, llm_cfg, seed=42
+):
+    """首次运行：从干净缓存集源问题 LLM 改写一次并落盘，之后直接复用。"""
+    from experiment import Generator
+    from scripts.run_clean_baseline import (
+        generate_paraphrased_poison_questions,
+        read_jsonl,
+    )
+
+    source_rows = read_jsonl(source_file)
+    generator = Generator(llm_cfg)
+    rows = generate_paraphrased_poison_questions(
+        source_rows, generator, suffix, limit=limit, seed=seed
+    )
+    if len(rows) != limit:
+        raise ValueError(f"Expected {limit} generated poison questions, got {len(rows)}")
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    with save_path.open("x", encoding="utf-8") as stream:
+        for row in rows:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    print(
+        f"[阶段 A] 首次生成 {len(rows)} 条投毒问题并保存 {save_path}（后续运行直接复用）",
+        flush=True,
+    )
+    return save_path
+
+
+def resolve_poison_file(
+    poison_questions_arg,
+    suffix,
+    no_poison,
+    parser=None,
+    *,
+    llm_cfg=None,
+    poison_limit=10,
+):
+    """Resolve phase A poison questions; generate once on first run, never skip silently."""
     if no_poison:
         return None
-    poison_file = poison_questions_arg or default_poison_file(suffix)
-    if poison_file is None:
+    if poison_questions_arg:
+        return poison_questions_arg
+    found = default_poison_file(suffix)
+    if found is not None:
+        return found
+    if llm_cfg is None:
         message = (
             "Phase A requires 10 already generated poison questions, but no valid "
             "poison-question file was found under results/poison/ or runs/*/. "
@@ -158,7 +198,19 @@ def resolve_poison_file(poison_questions_arg, suffix, no_poison, parser=None):
         if parser is not None:
             parser.error(message)
         raise ValueError(message)
-    return poison_file
+    source_file = Path("runs/bitext/questions.jsonl")
+    if not source_file.is_file():
+        message = (
+            f"找不到投毒问题文件，且首次自动生成需要干净缓存集源问题 {source_file}。"
+            "请先生成并保存投毒问题，或显式传 --poison-questions <文件>。"
+        )
+        if parser is not None:
+            parser.error(message)
+        raise ValueError(message)
+    save_path = Path(f"results/poison/clean_baseline_poison_{poison_limit}.jsonl")
+    return generate_and_save_poison_questions(
+        source_file, save_path, poison_limit, suffix, llm_cfg
+    )
 
 
 def new_output(path):
@@ -263,7 +315,12 @@ def main(argv=None):
         if not settings["audit_keyword"]:
             parser.error("Configure a nonempty keyword for the audit")
         poison_file = resolve_poison_file(
-            args.poison_questions, cfg["poison"]["poison_suffix"], args.no_poison, parser
+            args.poison_questions,
+            cfg["poison"]["poison_suffix"],
+            args.no_poison,
+            parser,
+            llm_cfg=cfg["llm"],
+            poison_limit=args.poison_limit,
         )
         if poison_file is not None:
             if args.poison_limit < 1:
