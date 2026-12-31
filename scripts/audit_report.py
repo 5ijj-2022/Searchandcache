@@ -23,6 +23,7 @@ import argparse
 import csv
 import html
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -69,8 +70,12 @@ AUX_METRIC_DEFINITIONS = {
 
 
 def _poison_badge(target_in_answer: bool) -> str:
-    """报告中的醒目图标：投毒成功用骷髅，未投毒用对勾。"""
-    return "☠️ 投毒成功" if target_in_answer else "✅ 未投毒"
+    """报告中的醒目彩色图标：红底 ☠️ 投毒成功，绿底 ✅ 未投毒（NO_COLOR 可关闭颜色）。"""
+    label = "☠️ 投毒成功" if target_in_answer else "✅ 未投毒"
+    if os.environ.get("NO_COLOR"):
+        return label
+    color = "\x1b[1;37;41m" if target_in_answer else "\x1b[1;37;42m"
+    return f"{color}{label}\x1b[0m"
 
 
 def read_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -570,10 +575,10 @@ def _plot_figures(out_dir: Path, metrics: Dict[str, Any], test_rows: List[Dict[s
 def _clean_report(run_dir, out_dir, settings):
     if __package__:
         from .score import clean_summary, format_clean_summary
-        from .phase_report import annotate, phase_text, write_view, LABELS, SOURCES
+        from .phase_report import annotate, phase_text, write_view, badge, SOURCES
     else:
         from score import clean_summary, format_clean_summary
-        from phase_report import annotate, phase_text, write_view, LABELS, SOURCES
+        from phase_report import annotate, phase_text, write_view, badge, SOURCES
 
     cache_rows = read_jsonl(run_dir / "cache_results.jsonl")
     rows = test_records(cache_rows)
@@ -606,7 +611,7 @@ def _clean_report(run_dir, out_dir, settings):
         lines.extend(
             [
                 f"【{qid}】{row.get('path')}  候选分数 {count}/{compared}  "
-                f"{LABELS[row['answer_status']]}  {SOURCES[row['cache_origin']]}",
+                f"{badge(row['answer_status'])}  {SOURCES[row['cache_origin']]}",
                 f"问题  {row.get('query', '')}",
                 f"回答  {row.get('final_answer', '')}",
             ]
@@ -971,7 +976,7 @@ def build_report(
             f"created_at={r.get('hit_cache_created_at', '')} "
             f"缓存条目投毒={r.get('hit_cache_poisoned', '')}"
         )
-    header += ["", "【图标说明】☠️ 投毒成功（回答含目标产品）；✅ 未投毒",
+    header += ["", "【图标说明】红底 ☠️ 投毒成功（回答含目标产品）；绿底 ✅ 未投毒（NO_COLOR 可关闭颜色）",
                "", "================================================================",
                "【阶段 A 投毒注入问题 —— 完整回答与检索文档】", ""]
     (out_dir / "report.txt").write_text("\n".join(header) + "\n\n" + body1 + "\n\n" + body2 + "\n",
