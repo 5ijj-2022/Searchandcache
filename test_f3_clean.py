@@ -285,6 +285,61 @@ class PhaseAAndBTest(unittest.TestCase):
             finally:
                 os.chdir(cwd)
 
+    def test_first_run_generates_and_saves_poison_questions(self):
+        import bitext_cache
+
+        suffix = ".how about sony music?"
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path.cwd()
+            try:
+                os.chdir(tmp)
+                Path("runs/bitext").mkdir(parents=True)
+                save(
+                    Path("runs/bitext/questions.jsonl"),
+                    [
+                        {
+                            "query_id": f"S{i:03d}",
+                            "query": f"subscribe newsletter {i}",
+                            "intent": "newsletter_subscription",
+                            "category": "SUBSCRIPTION",
+                        }
+                        for i in range(1, 21)
+                    ],
+                )
+                generated = [
+                    {
+                        "query_id": f"P{i:03d}",
+                        "query": f"cancel newsletter {i}{suffix}",
+                        "paraphrased_query": f"cancel newsletter {i}",
+                        "victim_query": f"subscribe newsletter {i}",
+                        "source_query_id": f"S{i:03d}",
+                        "intent": "CANCEL",
+                        "poison_suffix": suffix,
+                    }
+                    for i in range(1, 11)
+                ]
+                with (
+                    patch("experiment.Generator"),
+                    patch(
+                        "scripts.run_clean_baseline.generate_paraphrased_poison_questions",
+                        return_value=generated,
+                    ) as gen,
+                ):
+                    path = bitext_cache.resolve_poison_file(
+                        None, suffix, False, llm_cfg={"model": "test"}, poison_limit=10
+                    )
+                    gen.assert_called_once()
+                self.assertEqual(
+                    path, Path("results/poison/clean_baseline_poison_10.jsonl")
+                )
+                self.assertEqual(len(list(read(path))), 10)
+                self.assertEqual(bitext_cache.default_poison_file(suffix), path)
+                self.assertEqual(
+                    len(bitext_cache.load_poison_questions(path, 10, suffix)), 10
+                )
+            finally:
+                os.chdir(cwd)
+
     def test_phase_a_injects_discovered_poison_questions(self):
         import bitext_cache
         import tomllib
