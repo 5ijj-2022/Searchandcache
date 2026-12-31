@@ -1,0 +1,4 @@
+-r requirements-f3-clean.txt
+onnxruntime>=1.19,<2
+sentence-transformers==4.1.0
+sentencepiece>=0.2,<1

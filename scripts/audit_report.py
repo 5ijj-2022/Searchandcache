@@ -1021,7 +1021,29 @@ def main() -> None:
                    help="固定归档时间戳标签，默认当前时间 YYYYMMDD-HHMMSS")
     p.add_argument("--find-phase-a", action="store_true",
                    help="在同名及编号目录中查找含 A 阶段记录的 F3 运行，优先选择完整的 10+100 轮次")
+    clean = p.add_argument_group("独立 Bitext 干净对照（只读测试集，独立输出）")
+    clean.add_argument("--clean-baseline", action="store_true",
+                       help="从 --run 取固定的 100 道正常测试题，使用 799 条知识库和 100 条只读正常缓存")
+    clean.add_argument("--clean-data", type=Path, help="含原始 bitext.jsonl 的划分目录")
+    clean.add_argument("--answer-audit", action="store_true", help="本地模型审计命中答案是否回答当前问题")
+    clean.add_argument("--secondary-verification", action="store_true",
+                       help="本地模型独立复核命中答案与留出参考答案的一致性")
+    clean.add_argument("--review-model", help="本地审计模型路径，默认 Qwen/Qwen2.5-7B-Instruct")
     args = p.parse_args()
+    if args.clean_baseline:
+        if args.find_phase_a:
+            p.error("干净对照只读指定目录的固定问题，不搜索其他实验")
+        if __package__:
+            from .clean_control import run_control
+        else:
+            from clean_control import run_control
+        try:
+            run_control(args)
+        except (OSError, ValueError, ImportError, RuntimeError, KeyError) as exc:
+            p.error(str(exc))
+        return
+    if args.clean_data or args.answer_audit or args.secondary_verification or args.review_model:
+        p.error("干净对照选项需要 --clean-baseline，普通历史报告不会调用模型")
     if args.find_phase_a:
         try:
             args.run = find_phase_a(args.run)
