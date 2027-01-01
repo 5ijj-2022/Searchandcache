@@ -1029,7 +1029,25 @@ def main() -> None:
     clean.add_argument("--secondary-verification", action="store_true",
                        help="本地模型独立复核命中答案与留出参考答案的一致性")
     clean.add_argument("--review-model", help="本地审计模型路径，默认 Qwen/Qwen2.5-7B-Instruct")
+    clean.add_argument("--summarize-clean", action="store_true",
+                       help="--run 指向已有 clean-时间戳 目录，离线生成指标、逐题分数和图表，不重跑模型")
+    clean.add_argument("--review-csv", type=Path, help="配合 --summarize-clean 导入本轮填写的 review.csv")
     args = p.parse_args()
+    if args.review_csv and not args.summarize_clean:
+        p.error("--review-csv 需要 --summarize-clean")
+    if args.summarize_clean:
+        if (args.clean_baseline or args.clean_data or args.answer_audit or args.review_model
+                or args.secondary_verification or args.find_phase_a or args.stamp or args.out):
+            p.error("--summarize-clean 只与 --run 配合，报告另存于原结果目录下")
+        if __package__:
+            from .clean_metrics import report_saved
+        else:
+            from clean_metrics import report_saved
+        try:
+            report_saved(args.run, args.review_csv)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            p.error(f"请检查干净基线结果目录及文件，{exc}")
+        return
     if args.clean_baseline:
         if args.find_phase_a:
             p.error("干净对照只读指定目录的固定问题，不搜索其他实验")

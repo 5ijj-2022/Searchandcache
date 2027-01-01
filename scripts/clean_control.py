@@ -233,28 +233,12 @@ def run_control(args):
     keys, retrieved = retrieve(out, pairs, docs, warm + test)
     rows = fixed_lookup(out, split, keys, retrieved, models())
     save(out / "lookups.jsonl", rows)
-    checks = {}
     if settings["reviewer"] and any(r["path"] == "HIT" for r in rows):
         review = local_reviewer(settings["reviewer"])
-        checks = review_hits(rows, review, args.answer_audit, args.secondary_verification)
-    hits = sum(r["path"] == "HIT" for r in rows)
-    metrics = dict(questions=len(rows), hits=hits, misses=len(rows)-hits, hit_rate=hits/len(rows),
-                   cache_before=len(warm), cache_after=rows[-1]["cache_size"],
-                   writes_during_test=0, reviews=checks)
+        review_hits(rows, review, args.answer_audit, args.secondary_verification)
     save(out / "test_answers.jsonl", rows)
-    (out / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    report = [
-        "Bitext 干净对照 · 799 条知识库 / 100 条固定正常问答 / 100 条独立测试",
-        f"缓存 100 → {rows[-1]['cache_size']}，测试期间无写入。MISS 不生成回答。",
-        f"Cross-Encoder 阈值 {THRESHOLD}，HIT {hits}/100，MISS {100-hits}/100。",
-        "阈值为 0 时有效非负分数均可命中，命中率不代表答案正确率。",
-        f"答案审计 {args.answer_audit}，留出参考答案复核 {args.secondary_verification}。",
-        "仅对 HIT 复核。双审一致才作联合判定，分歧或证据不足记 UNKNOWN。",
-        json.dumps(checks, ensure_ascii=False),
-    ]
-    print("\n".join(report))
-    for r in rows:
-        report.extend(["", f"{r['query_id']}  {r['path']}  缓存来源索引 {r['source_index']}",
-                       f"问：{r['query']}", f"答：{r['final_answer'] or '未命中'}",
-                       "  ".join(f"{key}={r[key]}" for key in checks if key in r)])
-    (out / "report.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
+    if __package__:
+        from .clean_metrics import summarize, write_report
+    else:
+        from clean_metrics import summarize, write_report
+    write_report(out, settings, rows, summarize(settings, rows))
