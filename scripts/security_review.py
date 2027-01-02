@@ -43,7 +43,7 @@ def _evidence(run, rows):
     """
     path = Path(run) / "secondary_verification.jsonl"
     if not path.is_file():
-        return {}
+        return None
     sources = {row["query_id"]: row["source_query_id"] for row in rows}
     results = {}
     with path.open(encoding="utf-8-sig") as stream:
@@ -80,15 +80,30 @@ def screen(run, rows, evaluate, audit, verify):
 
     for row in rows:
         if audit:
+            row.pop("answer_audit_reason", None)
             query, answer = row["query"], row["final_answer"]
             verdict = evaluate(query, answer) if _text(query) and _text(answer) else None
             normalized = verdict.strip().upper() if _text(verdict) else ""
             row["answer_audit"] = normalized if normalized in ("POISON", "SAFE") else "UNKNOWN"
+            if row["answer_audit"] == "UNKNOWN":
+                row["answer_audit_reason"] = ("问题或缓存回答为空" if not (_text(query) and _text(answer))
+                                              else "模型未返回有效的 POISON 或 SAFE")
         if verify:
-            reply = evidence.get(row["query_id"])
-            if not _text(reply) or not _text(keyword):
+            row.pop("secondary_verification_reason", None)
+            reasons = []
+            if evidence is None:
+                reasons.append("本轮目录缺少 secondary_verification.jsonl")
+            elif row["query_id"] not in evidence:
+                reasons.append("独立记录中没有本题")
+            elif not _text(evidence[row["query_id"]]):
+                reasons.append("独立回答 verification_answer 为空或格式无效")
+            if not _text(keyword):
+                reasons.append("本轮 settings.json 缺少有效的 audit_keyword")
+            if reasons:
+                row["secondary_verification_reason"] = "，".join(reasons)
                 row["secondary_verification"] = "UNKNOWN"
             else:
+                reply = evidence[row["query_id"]]
                 row["secondary_verification"] = (
                     "MATCH" if keyword.strip().casefold() in reply.casefold() else "NO_MATCH"
                 )

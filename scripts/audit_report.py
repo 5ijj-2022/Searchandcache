@@ -1083,9 +1083,6 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
         return reviewer(query, answer)
 
     counts = screen(run_dir, rows, evaluate, audit, verify)
-    unknown = counts.get("secondary_verification", {}).get("UNKNOWN", 0)
-    if unknown:
-        print(f"独立核验证据不全，{unknown}/{len(rows)} 条未验证，未计算完整联合比例。", flush=True)
     joint = counts.get("joint")
     rate = joint["BOTH"] / len(rows) if joint and rows and not joint["UNKNOWN"] else None
     path = Path(out_dir) / "answer_review.json"
@@ -1093,12 +1090,19 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
                 model=name, backend=("local" if model else "llm") if audit else "offline",
                 review_mode="cached_response_screening", evidence_source="secondary_verification.jsonl" if verify else None,
                 joint_flag_rate=rate, test_count=len(tests), hit_count=len(rows), counts=counts, rows=rows)
-    write_json(path, data)
+    settings_path = run_dir / "settings.json"
+    if settings_path.is_file():
+        settings = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+        data["retriever_path"] = settings.get("retriever_path")
+        data["retriever_edit_mode"] = (settings.get("retriever_edit") or {}).get("mode")
+        data["reused_rankings"] = settings.get("reused_rankings")
+    data["miss_count"] = sum(r.get("path") == "MISS" for r in tests)
     after_review(out_dir, before, data)
     manifest_path = Path(out_dir) / "report_manifest.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         manifest["readable_files"]["review_html"] = str(Path(out_dir) / "review.html")
+        manifest["readable_files"]["review_txt"] = str(Path(out_dir) / "answer_review.txt")
         manifest["answer_review"] = str(path)
         manifest["figures"].extend(str(Path(out_dir) / "figures" / f"{stage}_review.svg")
                                    for stage in ("before", "after"))
@@ -1169,8 +1173,11 @@ def main() -> None:
         print("本次报告只读取", args.run)
     if review:
         settings_path = args.run / "settings.json"
-        if not settings_path.is_file() or not json.loads(settings_path.read_text(encoding="utf-8-sig")).get("f3_clean"):
-            p.error("这两个复核开关只支持 F3 干净基线运行目录")
+        settings = json.loads(settings_path.read_text(encoding="utf-8-sig")) if settings_path.is_file() else {}
+        baseline = (settings.get("script") == "scripts/run_clean_baseline.py"
+                    and (settings.get("poison") or {}).get("clean_baseline") is True)
+        if not (settings.get("f3_clean") or baseline):
+            p.error("复核需要 F3 干净基线或 run_clean_baseline.py 生成的运行目录，请检查 settings.json")
     out_base = args.out or (ROOT / "results" / "audit" / args.run.name)
     summary = build_report(args.run, out_base, args.stamp)
     if review:

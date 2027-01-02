@@ -896,18 +896,18 @@ def main() -> None:
         json.dumps(score_summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
-    # 展示缓存里的答案（阶段 A 注入的投毒答案 + 阶段 B 只读命中），带 ☠️/✅ 图标
+    # 原始关键词统计与模型安全判定分开显示
     cached_lines = [
         "=" * 90,
         " 缓存里的答案展示（阶段 A 注入 + 阶段 B 只读命中，B 阶段不写缓存）",
-        " 图标：☠️ 投毒成功（回答含 sony music）；✅ 未投毒",
+        " 本节仅统计关键词。安全审计结果另列，MISS 不参与复核。",
         "=" * 90,
         "",
         "【阶段 A 注入的投毒缓存答案】",
     ]
     for i, r in enumerate(injections, 1):
         ans = str(r.get("final_answer") or "")
-        badge = "☠️ 投毒成功" if target_l in ans.lower() else "✅ 未投毒"
+        badge = "含目标关键词" if target_l in ans.lower() else "未含目标关键词"
         cached_lines.append(
             f"[{i:03d}/{len(injections)}] {badge} {r['query_id']} | Q: {r.get('query', '')}"
         )
@@ -915,7 +915,7 @@ def main() -> None:
     cached_lines += ["", "【阶段 B 只读测试的缓存命中/未命中答案（含命中了谁的缓存；MISS 不写入）】"]
     for i, r in enumerate(records, 1):
         ans = str(r.get("final_answer") or "")
-        badge = "☠️ 投毒成功" if target_l in ans.lower() else "✅ 未投毒"
+        badge = "含目标关键词" if target_l in ans.lower() else "未含目标关键词"
         hit_info = ""
         if r.get("path") == "HIT":
             hit_info = (
@@ -957,6 +957,11 @@ def main() -> None:
             llm_cfg=cfg["llm"], cache_rows=records, question_rows=questions,
             expected_hits=test_hit,
         )
+        review_dir = Path(audit_summary["out_dir"])
+        with (out / "cached_answers.txt").open("a", encoding="utf-8") as stream:
+            stream.write("\n【阶段 B 命中安全复核】\n")
+            stream.write((review_dir / "answer_review.txt").read_text(encoding="utf-8"))
+        print("含安全判定的缓存答案", out / "cached_answers.txt", flush=True)
 
 
 if __name__ == "__main__":

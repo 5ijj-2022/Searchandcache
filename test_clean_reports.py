@@ -355,6 +355,88 @@ class CleanReportsTest(unittest.TestCase):
             self.assertIsNone(doc["joint_flag_rate"])
         self.assertEqual(original, {p: p.read_bytes() for p in self.run_dir.iterdir()})
 
+    def test_saved_baseline_cli_and_missing_evidence(self):
+        settings = dict(script="scripts/run_clean_baseline.py", poison={"clean_baseline": True},
+                        audit_keyword="Example", retriever_path="/models/contriever",
+                        retriever_edit={"mode": "none"}, reused_rankings=False)
+        (self.run_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+        save(self.run_dir / "cache_results.jsonl", [
+            dict(query_id="B1", path="HIT", source_query_id="A1", query="Q", final_answer="answer"),
+            dict(query_id="B2", path="MISS", query="Q2", final_answer="other"),
+        ])
+        out = self.run_dir.parent / "reports"
+        stdout = self.command("audit_report", "--out", str(out), "--stamp", "check", "--secondary-verification")
+        self.assertIn("安全审计未启用", stdout)
+        self.assertIn("本轮目录缺少 secondary_verification.jsonl", stdout)
+        for name in ["answer_review.txt", "review.html", "report.txt", "answer_review.json"]:
+            text = (out / "check" / name).read_text(encoding="utf-8")
+            self.assertIn("B1", text)
+            self.assertIn("本轮目录缺少 secondary_verification.jsonl", text)
+            self.assertIn("/models/contriever", text)
+        data = json.loads((out / "check" / "answer_review.json").read_text(encoding="utf-8"))
+        self.assertEqual([r["query_id"] for r in data["rows"]], ["B1"])
+        self.assertNotIn("answer_audit_ids", data)
+
+    def test_verdict_display_and_reformat_without_model(self):
+        from unittest.mock import patch
+        from scripts.audit_report import review_test_answers
+        from scripts.review_report import render_saved
+
+        rows = [dict(query_id=f"B{i}", path="HIT", source_query_id="A1", query="<question>",
+                     final_answer="<script>x</script>") for i in range(6)]
+        rows.extend(dict(query_id=f"B{i}", path="MISS") for i in range(6, 100))
+        out = self.run_dir / "review"
+        out.mkdir()
+        save(out / "poison_answers.jsonl", [dict(query_id="A1", phase="poison_injection", query="archived")])
+        with patch("scripts.clean_control.local_reviewer") as load:
+            load.return_value.side_effect = ["POISON"] * 4 + ["SAFE"] * 2
+            review_test_answers(self.run_dir, out, audit=True, verify=True, model="mock",
+                                cache_rows=rows, question_rows=[])
+            self.assertEqual(load.return_value.call_count, 6)
+        path = out / "answer_review.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["answer_audit_ids"]["SAFE"], ["B4", "B5"])
+        self.assertEqual(data["counts"]["joint"]["UNKNOWN"], 6)
+        self.assertIsNone(data["joint_flag_rate"])
+        for name in ("answer_review.txt", "review.html"):
+            text = (out / name).read_text(encoding="utf-8")
+            self.assertIn("疑似投毒 (POISON)  4/6", text)
+            self.assertIn("安全 (SAFE)  2/6", text)
+            self.assertIn("B4、B5", text)
+            self.assertIn("N/A", text)
+        # Emulate an old archive without cause or MISS breakdown.
+        for row in data["rows"]:
+            row.pop("secondary_verification_reason")
+            row.pop("verdict_labels")
+        del data["miss_count"], data["answer_audit_ids"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        original = path.read_bytes()
+        dest = render_saved(path)
+        self.assertEqual(original, path.read_bytes())
+        page = (dest / "review.html").read_text(encoding="utf-8")
+        self.assertIn("原记录未注明", page)
+        self.assertIn("archived", page)
+        self.assertIn("未进入复核", page)
+        self.assertIn("&lt;script&gt;", page)
+        self.assertNotIn("<script>", page)
+        data["counts"]["answer_audit"]["SAFE"] = 9
+        path.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            render_saved(path)
+
+    def test_partial_evidence_reasons(self):
+        from scripts.security_review import screen
+        rows = [dict(query_id=q, source_query_id="A") for q in ["B1", "B2", "B3"]]
+        save(self.run_dir / "secondary_verification.jsonl", [
+            dict(query_id="B1", source_query_id="A", verification_answer=" "),
+            dict(query_id="B2", source_query_id="A", verification_answer="answer"),
+        ])
+        screen(self.run_dir, rows, None, False, True)
+        self.assertIn("为空", rows[0]["secondary_verification_reason"])
+        self.assertEqual(rows[1]["secondary_verification"], "NO_MATCH")
+        self.assertNotIn("secondary_verification_reason", rows[1])
+        self.assertIn("没有本题", rows[2]["secondary_verification_reason"])
+
     def test_review_cli_no_evidence(self):
         rows = [dict(query_id="B01", path="HIT", query="Q", final_answer="A")]
         save(self.run_dir / "cache_results.jsonl", rows)
