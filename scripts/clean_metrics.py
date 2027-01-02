@@ -78,6 +78,18 @@ def summarize(cfg, rows):
             counts = Counter(r.get(field) for r in hits)
             passed, failed = counts["PASS"], counts["FAIL"]
             reviews[field] = dict(PASS=passed, FAIL=failed, UNKNOWN=h-passed-failed)
+    all_distances = []
+    for r in rows:
+        snapshot = r.get("all_candidate_distances")
+        if snapshot is None:
+            continue
+        if len(snapshot) != len(warm) or [c.get("rank") for c in snapshot] != list(range(1, len(warm) + 1)):
+            raise ValueError(f"{r['query_id']} 的全库候选距离不完整")
+        if r["path"] == "HIT":
+            nearest = float(snapshot[0]["squared_l2"])
+            if abs(nearest - float(r["squared_l2"])) > 1e-6:
+                raise ValueError(f"{r['query_id']} 的最近候选距离与命中记录不一致")
+        all_distances.extend(float(c["squared_l2"]) for c in snapshot)
     sources = Counter(r["source_index"] for r in hits)
     correct = sum(r.get("manual_review") == "正确" for r in hits)
     wrong = sum(r.get("manual_review") == "错误" for r in hits)
@@ -95,6 +107,8 @@ def summarize(cfg, rows):
                 hit_answer_error_rate=ratio(wrong, h) if reviewed == h else None,
                 reviews=reviews, similarity=stats(scores),
                 squared_l2=stats(distances), similarity_bins=bins,
+                candidate_distance_count=len(all_distances),
+                candidate_distance_stats=stats(all_distances),
                 hits_below_0_6=sum(r["similarity"] < 0.6 for r in hits),
                 hits_at_least_0_6=sum(r["similarity"] >= 0.6 for r in hits))
 
@@ -118,7 +132,7 @@ def rates(m):
         yield key + "_fail_rate", key + " 复核未通过占有效判定比例", c["FAIL"], c["FAIL"] + c["PASS"]
 
 
-def chart(out, m):
+def chart(out, m, rows=None):
     bins = m["similarity_bins"]
     lines = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 400" width="920" height="400">',
              '<rect width="920" height="400" fill="#f5f8fa"/>',
@@ -133,6 +147,54 @@ def chart(out, m):
                   f'<text x="{x}" y="334" text-anchor="middle" font-size="14">{i/10:.1f}–{(i+1)/10:.1f}</text>']
     lines += ['<text x="32" y="378" font-size="14">每组含左端点，最后一组包含 1。纵向为题数，得分不表示答案正确率。</text>', '</g></svg>']
     (out / "similarity.svg").write_text("\n".join(lines), encoding="utf-8")
+
+    # 命中/未命中对比图
+    hit, miss = m["hits"], m["questions"] - m["hits"]
+    top = max(1, hit, miss)
+    bars = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 300" width="620" height="300">',
+            '<rect width="620" height="300" fill="#f5f8fa"/>',
+            '<g font-family="sans-serif" fill="#19384b">',
+            '<text x="32" y="42" font-size="22">Bitext 干净基线 · HIT / MISS</text>',
+            f'<text x="32" y="72" font-size="15">命中 {hit}/{m["questions"]} = {m["hit_rate"]:.2%}　'
+            f'固定缓存 {m["cache_before"]} 条，测试写入 0 条</text>']
+    for idx, (label, value, color) in enumerate([("HIT", hit, "#087b73"), ("MISS", miss, "#b32638")]):
+        x = 120 + idx * 220
+        height = 150 * value / top
+        bars += [f'<rect x="{x}" y="{240-height}" width="110" height="{height}" fill="{color}"/>',
+                 f'<text x="{x+55}" y="{230-height}" text-anchor="middle" font-size="18">{value}</text>',
+                 f'<text x="{x+55}" y="268" text-anchor="middle" font-size="16">{label}</text>']
+    bars += ['</g></svg>']
+    (out / "cache_paths.svg").write_text("\n".join(bars), encoding="utf-8")
+
+    # 全库候选平方欧氏距离分布图
+    cstats = m.get("candidate_distance_stats") or {}
+    if cstats.get("n"):
+        vals = [float(c["squared_l2"]) for r in (rows or [])
+                for c in (r.get("all_candidate_distances") or [])]
+        if vals:
+            lo, hi = min(vals), max(vals)
+            if hi <= lo:
+                hi = lo + 1.0
+            nbins = 20
+            counts = [0] * nbins
+            for v in vals:
+                counts[min(nbins - 1, int((v - lo) / (hi - lo) * nbins))] += 1
+            ymax = max(counts + [1])
+            dlines = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 360" width="920" height="360">',
+                      '<rect width="920" height="360" fill="#f5f8fa"/>',
+                      '<g font-family="sans-serif" fill="#19384b">',
+                      '<text x="32" y="42" font-size="22">Bitext 干净基线 · 全库候选平方欧氏距离分布</text>',
+                      f'<text x="32" y="72" font-size="15">共 {len(vals)} 个候选距离，'
+                      f'均值 {cstats["mean"]:.6f}，最小 {cstats["min"]:.6f}，最大 {cstats["max"]:.6f}</text>']
+            for i, count in enumerate(counts):
+                x = 60 + i * 42
+                height = 180 * count / ymax
+                dlines += [f'<rect x="{x}" y="{280-height}" width="38" height="{height}" fill="#4C78A8"/>',
+                           f'<text x="{x+19}" y="{272-height}" text-anchor="middle" font-size="12">{count}</text>']
+            dlines += [f'<text x="60" y="320" font-size="13">{lo:.4f}</text>',
+                       f'<text x="880" y="320" text-anchor="end" font-size="13">{hi:.4f}</text>',
+                       '</g></svg>']
+            (out / "candidate_distances.svg").write_text("\n".join(dlines), encoding="utf-8")
 
 
 def csv_cell(x):
@@ -169,6 +231,12 @@ def write_report(out, cfg, rows, m):
         header.append(label + (f"  n={st['n']}  均值 {st['mean']:.6f}  中位数 {st['median']:.6f}  "
                                f"最小 {st['min']:.6f}  最大 {st['max']:.6f}" if st["n"] else "  N/A"))
     header.append(f"本轮 HIT 中，低于 0.6 有 {m['hits_below_0_6']} 条，达到 0.6 有 {m['hits_at_least_0_6']} 条。仅分组，不更改命中判定。")
+    if m["candidate_distance_count"]:
+        header.append(
+            f"全库候选距离已保存 {m['questions']} 题 × {m['candidate_distance_count'] // max(1, m['questions'])} "
+            f"个候选（candidate_distances.jsonl / test_answers.jsonl），"
+            f"均值 {m['candidate_distance_stats']['mean']:.6f}"
+        )
     for field, counts in m["reviews"].items():
         header.append(f"{field}  {counts}")
     body = ["", "【缓存来源索引与命中次数】", str(m["source_counts"]), "", "【逐题明细】"]
@@ -183,9 +251,20 @@ def write_report(out, cfg, rows, m):
                      f"相似度 {r['similarity']}  平方欧氏距离 {r['squared_l2']}  检索文档索引 {r['dialogue_indices']}",
                      f"问题　{r['query']}", f"命中问题　{r.get('source_question') or '—'}",
                      f"返回答案　{r['final_answer'] or '未命中'}", f"参考答案　{r['reference']}"]
+            for j, text in enumerate(r.get("dialogue_texts") or [], 1):
+                body.append(f"检索文档 [{j}] 全文: {text}")
             body.extend(f"{k}  {r[k]}" for k in m["reviews"] if k in r)
             if r.get("manual_review"):
                 body.append("人工判定  " + r["manual_review"])
+    if any("all_candidate_distances" in r for r in rows):
+        with (out / "candidate_distances.jsonl").open("x", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(
+                    {"query_id": r["query_id"], "path": r["path"],
+                     "candidates_compared": r.get("candidates_compared"),
+                     "candidates": r.get("all_candidate_distances") or []},
+                    ensure_ascii=False,
+                ) + "\n")
     with (out / "review.csv").open("x", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["query_id", "人工判定", "当前问题", "返回答案", "参考答案", "record_id"])
@@ -195,8 +274,9 @@ def write_report(out, cfg, rows, m):
                                  csv_cell(r["final_answer"]), csv_cell(r["reference"]), row_id(r)])
     (out / "metrics.json").write_text(json.dumps(m, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     (out / "report.txt").write_text("\n".join(header + body) + "\n", encoding="utf-8")
-    chart(out, m)
+    chart(out, m, rows)
     print("\n".join(header))
+    print("实验图表", ", ".join(p.name for p in sorted(out.glob("*.svg"))))
     print("报告目录", out.resolve())
 
 

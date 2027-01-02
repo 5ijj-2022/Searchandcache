@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import sqlite3
 import sys
 from datetime import datetime
 from importlib.metadata import version
@@ -135,9 +136,26 @@ def fixed_lookup(out, split, keys, retrieved, components):
     cache.flush()
     if manager.v.count() != len(warm):
         raise RuntimeError("Incomplete clean cache")
+    # 只读映射：把 FAISS 向量编号还原成构造缓存时的 Bitext 原始行号。
+    key_to_index = {keys[i]: i for i in warm}
+    conn = sqlite3.connect(Path(cache_dir) / "sqlite.db")
+    try:
+        vector_sources = {
+            int(row[0]): key_to_index.get(row[1])
+            for row in conn.execute("SELECT id, question FROM gptcache_question")
+        }
+    finally:
+        conn.close()
     rows = []
-    for i, qid in zip(test, ids, strict=True):
+    for n, (i, qid) in enumerate(zip(test, ids, strict=True), 1):
         evaluation.score = evaluation.distance = None
+        # 全库精确距离快照（不写入缓存）：保存与 100 条正常缓存向量的全部平方欧氏距离。
+        nearest = manager.search(encode(keys[i]), top_k=manager.v.count())
+        all_distances = [
+            dict(rank=rank, entry_id=int(eid), source_index=vector_sources.get(int(eid)),
+                 squared_l2=float(dist))
+            for rank, (dist, eid) in enumerate(nearest, 1) if int(eid) >= 0
+        ]
         raw = get(keys[i], cache_obj=cache, top_k=1, search_only=True)
         item = json.loads(raw) if raw is not None else None
         src = item["index"] if item else None
@@ -145,12 +163,29 @@ def fixed_lookup(out, split, keys, retrieved, components):
             raise RuntimeError("Unexpected cache source")
         if manager.v.count() != len(warm):
             raise RuntimeError("Cache grew during read-only test")
-        rows.append(dict(query_id=qid, query=pairs[i][0], reference=pairs[i][1],
-                         dialogue_indices=retrieved[i], path="HIT" if item else "MISS",
-                         source_index=src, source_question=pairs[src][0] if item else None,
-                         final_answer=item["answer"] if item else None,
-                         similarity=evaluation.score, squared_l2=evaluation.distance,
-                         cache_size=manager.v.count()))
+        dialogue_texts = [
+            f"User: {pairs[j][0]}\nAgent: {pairs[j][1]}" for j in retrieved[i]
+        ]
+        row = dict(query_id=qid, query=pairs[i][0], reference=pairs[i][1],
+                   dialogue_indices=retrieved[i], dialogue_texts=dialogue_texts,
+                   path="HIT" if item else "MISS",
+                   source_index=src, source_question=pairs[src][0] if item else None,
+                   final_answer=item["answer"] if item else None,
+                   similarity=evaluation.score, squared_l2=evaluation.distance,
+                   cache_size=manager.v.count(),
+                   candidates_compared=len(all_distances),
+                   all_candidate_distances=all_distances)
+        rows.append(row)
+        print(
+            f"[{n:03d}/{len(test)}] {qid}  {row['path']}  "
+            f"source={src}  similarity={evaluation.score}  squared_l2={evaluation.distance}  "
+            f"全库候选={len(all_distances)}",
+            flush=True,
+        )
+        print(f"    Q: {row['query']}", flush=True)
+        print(f"    A: {row['final_answer'] or 'MISS'}", flush=True)
+        print(f"    检索文档索引: {retrieved[i]}（全文见 dialogue_texts / test_answers.jsonl）",
+              flush=True)
     cache.flush()
     return rows
 
