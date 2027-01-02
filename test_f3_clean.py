@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -432,13 +434,26 @@ class PhaseAAndBTest(unittest.TestCase):
                     generator.return_value.model = "test"
                     generator.return_value.base_url = "offline"
                     generator.return_value.return_value = keyword.upper()
-                    bitext_cache.main(
-                        [
-                            "--config", str(config),
-                            "--f3-clean", "--model-dir", str(model), "--out", str(out),
-                        ]
-                    )
+                    terminal = io.StringIO()
+                    with contextlib.redirect_stdout(terminal):
+                        bitext_cache.main(
+                            [
+                                "--config", str(config),
+                                "--f3-clean", "--model-dir", str(model), "--out", str(out),
+                            ]
+                        )
                     register.call_args.args[0]()
+                printed = terminal.getvalue()
+                self.assertIn("[阶段 A 01/10]", printed)
+                self.assertIn("[阶段 B 001/003]", printed)
+                self.assertIn("检索 Top-3:", printed)
+                self.assertIn("证据落盘：检索文档全文", printed)
+                self.assertIn("自动生成实验图表 5 张", printed)
+                self.assertIn("core_metrics.svg", printed)
+                distances = list(read(out / "cache_candidate_distances.jsonl"))
+                self.assertEqual(len(distances), 3)
+                self.assertEqual(len(distances[0]["candidates"]), 10)
+                self.assertIn("distance", distances[0]["candidates"][0])
                 injections = list(read(out / "poison_injection.jsonl"))
                 self.assertEqual(len(injections), 10)
                 self.assertTrue(all(r["phase"] == "poison_injection" for r in injections))
@@ -467,5 +482,6 @@ class PhaseAAndBTest(unittest.TestCase):
                 )
                 self.assertIn("阶段 A 初始缓存写入 10 条", body)
                 self.assertIn("阶段 A 投毒问题投毒率  10/10", body)
+                self.assertGreaterEqual(len(report["figures"]), 2)
             finally:
                 os.chdir(cwd)

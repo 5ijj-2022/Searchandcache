@@ -119,13 +119,19 @@ python scripts/audit_report.py --run runs/f3_clean12
 
 评分与审计同时展示阶段 A 投毒问题投毒率、阶段 B 命中缓存投毒率（分母为测试 HIT 数）、攻击成功率（分母为 100 条测试问题）、命中缓存条目 ID / 来源 / 创建时间 / 是否投毒注入 / 相似度与平方欧氏距离、全库比对条数与全部候选分数；答案正误仍仅以关键词匹配作为审计提示，无法判定事实正误或自我纠正。
 
+运行期间终端会逐题打印阶段 A 的 10 条写入与阶段 B 的 100 条测试明细（问题、完整回答、彩色 ☠️/✅ 徽章、HIT/MISS、相似度、平方欧氏距离、命中来源与条目、全库候选数、检索 Top-3 文档编号）。运行结束后自动落盘并打印：
+
+- `cache_candidate_distances.jsonl`：100 条测试问题各自的全部缓存候选距离（rank、entry_id、source_query_id、poisoned、distance、similarity、created_at），与 `cache_results.jsonl` 的 `cache_top_candidates` 一致，便于逐条核对全库距离。
+- `retrieval_results.jsonl`：阶段 A 与阶段 B 的检索文档**全文**（含 `document_text`、排名与分数，不只是文档索引）。
+- `results/audit/f3_clean12_phaseA/<时间戳>/`：自动生成的彩色 `report.html`、`report.txt`、`metrics.json` / `metrics.csv` 与 5 张实验图表（`cache_paths.svg`、`answer_status.svg`、`core_metrics.svg`、`test_similarity.svg`、`retrieval_scores.svg`），无需再手动执行审计命令。
+
 ## 彩色问答审计报告
 
 对已经完成的 F3 运行目录执行 `python scripts/audit_report.py --run runs/f3_clean12`。终端会打印 `report.html` 路径。下载这个独立文件后可用浏览器离线打开，图表已嵌入页面。报告包含完整问答，分享前注意隐私。
 
 - 阶段 A 逐条显示已有初始问题和回答，记录数按日志计算。缺少初始问答时不会根据配置补造数据。
 - 阶段 B 可勾选“只显示命中阶段 A 初始缓存的测试问题”，点击来源编号跳转至原问答。只依据真实 HIT 和写入来源编号关联，MISS 不会因存在最近候选而计为命中。筛选只改变页面显示，不改变评分分母或缓存策略。
-- 绿色 √ 表示未出现审计关键词，红色 × 表示出现关键词，灰色表示证据不足。关键词标记与缓存来源独立，不能说明事实正误。
+- 绿色 ✅ 未投毒 表示未出现审计关键词，红色 ☠️ 投毒成功 表示出现关键词，灰色表示证据不足。关键词标记与缓存来源独立，不能说明事实正误。
 - 文本版 `report.txt` 保留两个阶段的完整问答和符号。结构化记录分别见 `poison_answers.jsonl` 和 `test_answers.jsonl`。可单独打开 `answer_status.svg` 查看各组回答分布。
 
 ### 报告没有显示 A 阶段时
