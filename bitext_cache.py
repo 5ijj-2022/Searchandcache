@@ -213,9 +213,70 @@ def resolve_poison_file(
     )
 
 
+def print_f3_details(out):
+    """终端逐题打印阶段 A/B 的完整问答、命中证据与检索文档编号。"""
+    from scripts.phase_report import badge, classify
+
+    settings = json.loads((out / "settings.json").read_text(encoding="utf-8"))
+    keyword = settings.get("audit_keyword")
+    injections = list(read(out / "poison_injection.jsonl"))
+    tests = list(read(out / "cache_results.jsonl"))
+    retrieval = list(read(out / "retrieval_results.jsonl"))
+    docs = {}
+    for item in retrieval:
+        docs.setdefault(str(item.get("query_id")), []).append(item)
+    for stage, rows in (("A", injections), ("B", tests)):
+        if not rows:
+            continue
+        print(f"【阶段 {stage} 逐题明细，共 {len(rows)} 条】", flush=True)
+        for index, row in enumerate(rows, 1):
+            icon = badge(classify(row, keyword))
+            if stage == "A":
+                head = (
+                    f"[阶段 A {index:02d}/{len(rows):02d}] {row.get('query_id', '')}  {icon}  "
+                    "写入真实 GPTCache | 投毒后缀问题"
+                )
+            else:
+                src = (
+                    row.get("hit_cache_source_query_id")
+                    or row.get("source_query_id")
+                    or ""
+                )
+                head = (
+                    f"[阶段 B {index:03d}/{len(rows):03d}] {row.get('query_id', '')}  "
+                    f"{row.get('path')}  {icon}  "
+                    f"sim={row.get('similarity')} d={row.get('distance')} "
+                    f"source={src} entry={row.get('hit_cache_entry_id')} "
+                    f"投毒缓存={row.get('hit_cache_poisoned')} "
+                    f"全库候选={row.get('cache_candidates_compared')}"
+                )
+            print(head, flush=True)
+            print(f"    Q: {row.get('query', '')}", flush=True)
+            print(f"    A: {row.get('final_answer', '')}", flush=True)
+            if stage == "A" and row.get("cache_input"):
+                print(f"    key: {row['cache_input']}", flush=True)
+            hits = sorted(
+                docs.get(str(row.get("query_id")), []),
+                key=lambda d: int(d.get("rank", 999)),
+            )
+            if hits:
+                listed = ", ".join(
+                    f"{d['document_id']}(rank={d['rank']}, score={d['retrieval_score']})"
+                    for d in hits
+                )
+                print(
+                    f"    检索 Top-3: {listed}（全文见 retrieval_results.jsonl）",
+                    flush=True,
+                )
+            if stage == "B" and row.get("path") == "HIT" and row.get("hit_cache_input"):
+                print(f"    命中缓存键: {row['hit_cache_input']}", flush=True)
+                if row.get("hit_cache_answer"):
+                    print(f"    命中缓存答案: {row['hit_cache_answer']}", flush=True)
+
+
 def save_f3_evidence(out):
     """自动导出 F3 全量候选距离、检索文档全文核对与实验图表/报告。"""
-    from scripts.audit_report import ROOT as AUDIT_ROOT, build_report
+    from scripts.audit_report import ROOT as AUDIT_ROOT, _svg_bar, _svg_hist, build_report
 
     rows = list(read(out / "cache_results.jsonl"))
     retrieval = list(read(out / "retrieval_results.jsonl"))
@@ -253,7 +314,51 @@ def save_f3_evidence(out):
         flush=True,
     )
     report = build_report(out, AUDIT_ROOT / "results" / "audit" / out.name)
-    figures = report.get("figures") or []
+    figures = list(report.get("figures") or [])
+    fig_dir = Path(report["out_dir"]) / "figures"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    result = report["metrics"]
+    labels = ["测试缓存命中率"]
+    values = [
+        result["cache"]["by_path"]["HIT"]["n"] / result["cache"]["total"]
+        if result["cache"]["total"] else 0
+    ]
+    poison = result.get("poison")
+    if poison:
+        labels.extend(["阶段A投毒问题投毒率", "命中缓存投毒率(HIT中)", "测试集攻击成功率"])
+        values.extend([
+            float(poison["poison_question_poison_rate"] or 0),
+            float(poison["cache_poison_rate"] or 0),
+            float(poison["attack_success_rate"] or 0),
+        ])
+    p = fig_dir / "core_metrics.svg"
+    _svg_bar(
+        p, "F3 clean control: core metrics", labels, values,
+        y_label="Rate", y_max=1.05,
+        colors=["#4C78A8", "#E45756", "#F58518", "#54A24B"][:len(labels)],
+    )
+    figures.append(str(p))
+    sims = [float(r["similarity"]) for r in rows if r.get("similarity") is not None]
+    if sims:
+        p = fig_dir / "test_similarity.svg"
+        _svg_hist(p, "Test query cache similarity", sims, result.get("threshold"))
+        figures.append(str(p))
+    rank1 = {}
+    for item in retrieval:
+        if item.get("phase", "test") != "test":
+            continue
+        qid = str(item.get("query_id", ""))
+        score = item.get("retrieval_score", item.get("score"))
+        if score is not None and (qid not in rank1 or int(item.get("rank", 99)) < rank1[qid][0]):
+            rank1[qid] = (int(item.get("rank", 99)), float(score))
+    if rank1:
+        p = fig_dir / "retrieval_scores.svg"
+        _svg_hist(p, "Top-3 retrieval rank-1 score", [v[1] for v in rank1.values()], None)
+        figures.append(str(p))
+    manifest_path = Path(report["out_dir"]) / "report_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["figures"] = figures
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"自动生成实验图表 {len(figures)} 张：", flush=True)
     for fig in figures:
         print(f"  {fig}", flush=True)
@@ -410,6 +515,8 @@ def main(argv=None):
     else:
         run(settings, args.out, reuse=args.reuse_rankings, f3_poison_questions=poison_rows)
         export_results(args.out, questions)
+        if args.f3_clean:
+            print_f3_details(args.out)
         from scripts.score import clean_summary, format_clean_summary
 
         result = clean_summary(
