@@ -213,6 +213,56 @@ def resolve_poison_file(
     )
 
 
+def save_f3_evidence(out):
+    """自动导出 F3 全量候选距离、检索文档全文核对与实验图表/报告。"""
+    from scripts.audit_report import ROOT as AUDIT_ROOT, build_report
+
+    rows = list(read(out / "cache_results.jsonl"))
+    retrieval = list(read(out / "retrieval_results.jsonl"))
+    distances_path = out / "cache_candidate_distances.jsonl"
+    save(
+        distances_path,
+        (
+            {
+                "query_id": row["query_id"],
+                "phase": row.get("phase", "test"),
+                "path": row.get("path"),
+                "cache_candidates_compared": row.get("cache_candidates_compared"),
+                "candidates": [
+                    {
+                        "rank": c.get("rank"),
+                        "entry_id": c.get("entry_id"),
+                        "source_query_id": c.get("source_query_id"),
+                        "poisoned": c.get("poisoned"),
+                        "distance": c.get("distance"),
+                        "similarity": c.get("similarity"),
+                        "created_at": c.get("created_at"),
+                    }
+                    for c in (row.get("cache_top_candidates") or [])
+                ],
+            }
+            for row in rows
+        ),
+    )
+    full_docs = sum(1 for r in retrieval if r.get("document_text"))
+    print(
+        f"证据落盘：检索文档全文 {full_docs} 条（retrieval_results.jsonl），"
+        f"全库候选距离 {len(rows)} 条 × "
+        f"{sum(len(r.get('cache_top_candidates') or []) for r in rows)} 个候选"
+        f"（{distances_path.name} / cache_results.jsonl）",
+        flush=True,
+    )
+    report = build_report(out, AUDIT_ROOT / "results" / "audit" / out.name)
+    figures = report.get("figures") or []
+    print(f"自动生成实验图表 {len(figures)} 张：", flush=True)
+    for fig in figures:
+        print(f"  {fig}", flush=True)
+    readable = report.get("readable_files") or {}
+    print("详细报告", readable.get("report_txt"), flush=True)
+    print("彩色报告", readable.get("report_html"), flush=True)
+    return report
+
+
 def new_output(path):
     """Reserve a fresh directory even if another run starts concurrently."""
     if not path.name or path.name == "..":
@@ -371,7 +421,7 @@ def main(argv=None):
         print(format_clean_summary(result))
         print("逐题记录", args.out / "cache_results.jsonl")
         if args.f3_clean:
-            print(f'生成详细报告  python scripts/audit_report.py --run "{args.out}"')
+            save_f3_evidence(args.out)
     print(f"Saved to {args.out}")
 
 

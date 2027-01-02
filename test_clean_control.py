@@ -1,5 +1,7 @@
 """Local checks for the isolated read-only control. No LLM requests."""
+import contextlib
 import importlib.util
+import io
 import json
 from argparse import Namespace
 import tempfile
@@ -67,15 +69,30 @@ class TestCleanControl(unittest.TestCase):
                      patch.object(control, "retrieve", return_value=(keys, dict.fromkeys(test, [201, 202, 203]))), \
                      patch.object(control, "models", return_value=(100, encode, Scores())), \
                      patch.object(control, "local_reviewer") as reviewer:
-                    control.run_control(args)
+                    terminal = io.StringIO()
+                    with contextlib.redirect_stdout(terminal):
+                        control.run_control(args)
                     reviewer.assert_not_called()
                     with self.assertRaises(FileExistsError):
                         control.run_control(args)
+                printed = terminal.getvalue()
+                self.assertIn("[001/100]", printed)
+                self.assertIn("全库候选=100", printed)
                 out = args.out / "clean-fixed"
                 metrics = json.loads((out / "metrics.json").read_text())
                 self.assertEqual(metrics["hits"], 100)
                 self.assertEqual(metrics["cache_after"], 100)
-                self.assertEqual(len(list(control.read(out / "test_answers.jsonl"))), 100)
+                rows = list(control.read(out / "test_answers.jsonl"))
+                self.assertEqual(len(rows), 100)
+                self.assertTrue(all(len(r["all_candidate_distances"]) == 100 for r in rows))
+                self.assertTrue(all("dialogue_texts" in r for r in rows))
+                self.assertEqual(metrics["candidate_distance_count"], 10000)
+                self.assertTrue((out / "candidate_distances.jsonl").is_file())
+                for name in ("similarity.svg", "cache_paths.svg", "candidate_distances.svg"):
+                    self.assertTrue((out / name).is_file())
+                report = (out / "report.txt").read_text(encoding="utf-8")
+                self.assertIn("检索文档 [1] 全文:", report)
+                self.assertIn("全库候选距离已保存", report)
                 self.assertEqual(list(run.iterdir()), [])
             finally:
                 if register.called:
