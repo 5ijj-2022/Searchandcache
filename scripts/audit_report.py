@@ -1,6 +1,6 @@
 """最终审计与报告脚本：按 lunwen 口径导出回答全文、检索文档、时间戳缓存快照、指标与图表。
 
-默认只读分析。可选的 B 阶段答案复核使用本地模型，结果单独保存。
+默认只读分析。可选的 F3 阶段 B 答案复核默认使用项目 [llm] 接口，结果单独保存。
 输入为已经完成的运行目录。对 bitext_cache.py --f3-clean 的输出单独生成干净对照报告。
 
 输出目录按时间戳归档，永不覆盖：
@@ -1012,14 +1012,14 @@ def build_report(
     return summary
 
 
-def review_test_answers(run_dir, out_dir, *, audit, verify, model=None):
+def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=None):
     """Assess saved normal test HITs only. Do not pass sources, labels or scores to the model."""
     if not (audit or verify):
         return
     if __package__:
-        from .clean_control import REVIEWER, local_reviewer, review_hits
+        from .clean_control import local_reviewer, review_hits, review_messages
     else:
-        from clean_control import REVIEWER, local_reviewer, review_hits
+        from clean_control import local_reviewer, review_hits, review_messages
 
     questions = {}
     for q in read_jsonl(run_dir / "questions.jsonl"):
@@ -1042,20 +1042,39 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None):
                          reference=q.get("reference") or result.get("reference")))
 
     reviewer = None
-    name = model or REVIEWER
+    # Use trusted project configuration, never an endpoint or key name from a saved run.
+    if not model and llm_cfg is None:
+        import tomllib
+        with (ROOT / "config.toml").open("rb") as config:
+            llm_cfg = tomllib.load(config)["llm"]
+    name = model or os.environ.get("LLM_MODEL") or llm_cfg.get("model")
 
     def evaluate(task, evidence):
         nonlocal reviewer
         if not all(isinstance(v, str) and v.strip() for v in evidence.values()):
             return "UNKNOWN"
         if reviewer is None:
-            print(f"加载复核模型 {name}，仅复核 {len(rows)} 条 B 阶段命中", flush=True)
-            reviewer = local_reviewer(name)
+            if model:
+                print(f"使用本地复核模型 {name}", flush=True)
+                reviewer = local_reviewer(name)
+            else:
+                from experiment import Generator
+
+                generate = Generator(llm_cfg)
+                print(f"使用项目 [llm] 接口 {name}，仅复核 {len(rows)} 条 B 阶段命中", flush=True)
+
+                def api_review(task, evidence):
+                    system, user = review_messages(task, evidence)
+                    reply = generate({"system": system["content"], "user": user["content"]})
+                    return reply.strip().upper()
+
+                reviewer = api_review
         return reviewer(task, evidence)
 
     counts = review_hits(rows, evaluate, audit, verify)
     path = Path(out_dir) / "answer_review.json"
     write_json(path, dict(answer_audit=audit, secondary_verification=verify, model=name,
+                          backend="local" if model else "llm",
                           test_count=len(tests), hit_count=len(rows), counts=counts, rows=rows))
     print("B 阶段答案复核", json.dumps(counts, ensure_ascii=False))
     print("复核明细", path)
@@ -1074,10 +1093,10 @@ def main() -> None:
     clean.add_argument("--clean-baseline", action="store_true",
                        help="从 --run 取固定的 100 道正常测试题，使用 799 条知识库和 100 条只读正常缓存")
     clean.add_argument("--clean-data", type=Path, help="含原始 bitext.jsonl 的划分目录")
-    clean.add_argument("--answer-audit", action="store_true", help="本地模型审计命中答案是否回答当前问题")
+    clean.add_argument("--answer-audit", action="store_true", help="审计命中答案是否回答当前问题，F3 默认调用项目 [llm] 接口")
     clean.add_argument("--secondary-verification", action="store_true",
-                       help="本地模型独立复核命中答案与留出参考答案的一致性")
-    clean.add_argument("--review-model", help="本地审计模型路径，默认 Qwen/Qwen2.5-7B-Instruct")
+                       help="复核命中答案与参考答案的一致性，F3 默认调用项目 [llm] 接口")
+    clean.add_argument("--review-model", help="指定本地模型以替代 F3 默认 API，独立 --clean-baseline 仍默认使用本地 Qwen")
     clean.add_argument("--summarize-clean", action="store_true",
                        help="--run 指向已有 clean-时间戳 目录，离线生成指标、逐题分数和图表，不重跑模型")
     clean.add_argument("--review-csv", type=Path, help="配合 --summarize-clean 导入本轮填写的 review.csv")
@@ -1125,8 +1144,11 @@ def main() -> None:
     out_base = args.out or (ROOT / "results" / "audit" / args.run.name)
     summary = build_report(args.run, out_base, args.stamp)
     if review:
-        review_test_answers(args.run, summary["out_dir"], audit=args.answer_audit,
-                            verify=args.secondary_verification, model=args.review_model)
+        try:
+            review_test_answers(args.run, summary["out_dir"], audit=args.answer_audit,
+                                verify=args.secondary_verification, model=args.review_model)
+        except (OSError, ImportError, RuntimeError, ValueError, KeyError) as exc:
+            p.error(f"原报告已保存到 {summary['out_dir']}，复核未完成。{exc}")
     if "overview" in summary:
         print(summary["overview"])
         if not summary["metrics"]["phase_counts"]["initial_log_rows"]:

@@ -331,7 +331,7 @@ class CleanReportsTest(unittest.TestCase):
             with patch("scripts.clean_control.local_reviewer") as load:
                 mock_review = load.return_value
                 mock_review.side_effect = lambda task, data: "FAIL" if "reference" in data else "PASS"
-                review_test_answers(self.run_dir, out, audit=audit, verify=verify)
+                review_test_answers(self.run_dir, out, audit=audit, verify=verify, model="local-test")
             result = out / "answer_review.json"
             if not (audit or verify):
                 load.assert_not_called()
@@ -360,3 +360,46 @@ class CleanReportsTest(unittest.TestCase):
         self.command("audit_report", "--out", str(out), "--stamp", "check", "--secondary-verification")
         data = json.loads((out / "check" / "answer_review.json").read_text(encoding="utf-8"))
         self.assertEqual(data["counts"]["reference_check"]["UNKNOWN"], 1)
+
+    def test_project_reviewer(self):
+        import importlib
+        import tomllib
+        from unittest.mock import MagicMock, patch
+        from scripts.audit_report import review_test_answers
+
+        save(self.run_dir / "questions.jsonl", [
+            dict(query_id="B01", query="Q", reference="ref"),
+        ])
+        save(self.run_dir / "cache_results.jsonl", [
+            dict(query_id="B01", path="HIT", final_answer="reply", source_query_id="excluded"),
+            dict(query_id="B02", path="MISS", final_answer="not sent"),
+        ])
+        importlib.import_module("experiment")  # Load once before patching sys.modules.
+        config = Path(__file__).resolve().with_name("config.toml")
+        cfg = tomllib.loads(config.read_text(encoding="utf-8"))["llm"]
+        for override in (False, True):
+            api = MagicMock()
+            create = api.OpenAI.return_value.chat.completions.create
+            create.return_value.choices[0].message.content = " pass "
+            env = {cfg["key_env"]: "test-only", "HF_HUB_OFFLINE": "1",
+                   "LLM_MODEL": "override" if override else ""}
+            out = self.run_dir.parent / f"api-{override}"
+            with patch.dict(os.environ, env), patch.dict(sys.modules, {"openai": api}), \
+                    patch("scripts.clean_control.local_reviewer") as local:
+                review_test_answers(self.run_dir, out, audit=True, verify=True)
+            local.assert_not_called()
+            self.assertEqual(api.OpenAI.call_args.kwargs["base_url"], cfg["base_url"])
+            self.assertEqual(create.call_count, 2)
+            expected = "override" if override else cfg["model"]
+            for i, call in enumerate(create.call_args_list):
+                self.assertEqual(call.kwargs["model"], expected)
+                payload = json.loads(call.kwargs["messages"][1]["content"])
+                evidence = dict(question="Q", answer="reply")
+                if i:
+                    evidence["reference"] = "ref"
+                self.assertEqual(payload, evidence)
+            raw = (out / "answer_review.json").read_text(encoding="utf-8")
+            self.assertNotIn("test-only", raw)
+            data = json.loads(raw)
+            self.assertEqual((data["backend"], data["model"]), ("llm", expected))
+            self.assertEqual(data["counts"]["joint"]["PASS"], 1)
