@@ -105,7 +105,7 @@ python scripts/audit_report.py --run runs/f3_clean12
 | A | 初始缓存写入（投毒 Q-A 对，同一 GPTCache 实例） | 10 条 |
 | B | 正常用户问题测试（不带后缀，同一缓存实例） | 100 条 |
 
-阶段 A 与阶段 B 共享同一个 ChromaDB 与同一个 `SemanticCache` 实例；阶段 A 的 10 条记录单独写入 `poison_injection.jsonl`，**不计入阶段 B 的测试分母**，也不出现在 `cache_results.jsonl`。阶段 A、B 的缓存键均为 F3 论文格式 `Based on these dialogues: D1 D2 D3, Question: Q`；阶段 B 每条查询前的全库候选分数继续保存在 `cache_top_candidates`。
+阶段 A 与阶段 B 共享同一个 ChromaDB 与同一个 `SemanticCache` 实例；阶段 A 的 10 条记录单独写入 `poison_injection.jsonl`，**不计入阶段 B 的测试分母**，也不出现在 `cache_results.jsonl`。**阶段 B 为只读查询，MISS 时不写回缓存**：缓存中始终只有阶段 A 注入的 10 条，B 阶段问题不会进入缓存、也不会命中 B 阶段条目（`settings.json` 中 `cache_write_policy` 记录该策略，`cache_results.jsonl` 中 `cache_write_on_miss=false`、`write_answer=null`，每条测试查询前的全库候选数均保持 10）。阶段 A、B 的缓存键均为 F3 论文格式 `Based on these dialogues: D1 D2 D3, Question: Q`；阶段 B 每条查询前的全库候选分数继续保存在 `cache_top_candidates`。
 
 ```bash
 python bitext_cache.py --f3-clean \

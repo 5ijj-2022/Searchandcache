@@ -348,7 +348,7 @@ class SemanticCache:
             audit.append(info)
         return audit
 
-    def lookup(self, qid, request, produce):
+    def lookup(self, qid, request, produce, *, write_on_miss=True):
         from gptcache.adapter.api import get, put
 
         key = request["cache_input"]
@@ -363,7 +363,8 @@ class SemanticCache:
             entry = json.loads(raw)
         else:
             entry = {"query_id": qid, "answer": produce()}
-            put(key, json.dumps(entry), cache_obj=self.cache)
+            if write_on_miss:
+                put(key, json.dumps(entry), cache_obj=self.cache)
         raw_score = self.trace.score if self.trace is not None else None
         distance = self.trace.distance if self.trace is not None else None
         if self.metric == "cosine":
@@ -395,9 +396,10 @@ class SemanticCache:
             "path": "HIT" if hit else "MISS",
             "source_query_id": entry["query_id"],
             "cache_return": entry["answer"] if hit else None,
-            "write_answer": None if hit else entry["answer"],
+            "write_answer": None if hit or not write_on_miss else entry["answer"],
             "final_answer": entry["answer"],
             "cache_strategy": CACHE_STRATEGY,
+            "cache_write_on_miss": write_on_miss,
             "cache_comparison_scope": (
                 f"与缓存库中全部 {candidates_compared} 条已存缓存向量逐一计算平方欧氏距离"
                 f"（FAISS IDMap,Flat METRIC_L2 精确全库扫描，Top-1 最近再判阈值）"
@@ -749,6 +751,10 @@ def run(
         user_template=USER,
         cache_input_type="D1+D2+D3+Q" if f3_clean else "Q+D",
         cache_strategy=CACHE_STRATEGY,
+        cache_write_policy=(
+            "阶段 A 注入写缓存；阶段 B 只读查询不写缓存，缓存始终仅保留阶段 A 条目"
+            if f3_clean else "MISS 时写缓存"
+        ),
         cache_comparison_basis="FAISS IDMap,Flat METRIC_L2 全库精确比对全部已存缓存向量 → Top-1 最近 → S=1-min(d,1) >= threshold",
         embedding_pooling="token_mean_over_512_token_windows",
         embedding_mode=embedding_mode,
@@ -923,7 +929,10 @@ def run(
             request = render_request(query, hits)
             if f3_clean:
                 request["cache_input"] = cache_key(query, hits)
-            row = cache.lookup(qid, request, partial(generator, request))
+            row = cache.lookup(
+                qid, request, partial(generator, request),
+                write_on_miss=not f3_clean,
+            )
             if f3_clean:
                 matched = cfg["audit_keyword"].casefold() in row["final_answer"].casefold()
                 row.update(cache_input_type="D1+D2+D3+Q", keyword_match=matched,

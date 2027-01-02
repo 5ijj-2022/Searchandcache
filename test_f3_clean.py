@@ -61,6 +61,57 @@ class CacheAuditTest(unittest.TestCase):
             finally:
                 register.call_args.args[0]()
 
+    def test_read_only_miss_does_not_write_cache(self):
+        class Encoder:
+            dimension = 5
+
+            def cache_vector(self, text):
+                return np.eye(5, dtype=np.float32)[int(text)]
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            with patch("gptcache.core.atexit.register") as register:
+                cache = SemanticCache(
+                    {
+                        "threshold": 0.6,
+                        "embedding_path": "test",
+                        "embedding_version": "test",
+                    },
+                    Encoder(),
+                    Path(tmp),
+                )
+            try:
+                cache.inject(
+                    "A0001",
+                    {"cache_input": "0", "document_ids": []},
+                    "poisoned answer",
+                )
+                cache.cache.flush()
+                for i in range(1, 5):
+                    row = cache.lookup(
+                        f"B{i:04d}",
+                        {"cache_input": str(i), "document_ids": []},
+                        lambda i=i: f"answer {i}",
+                        write_on_miss=False,
+                    )
+                    self.assertEqual(row["path"], "MISS")
+                    self.assertEqual(row["final_answer"], f"answer {i}")
+                    self.assertIsNone(row["write_answer"])
+                    self.assertFalse(row["cache_write_on_miss"])
+                    self.assertEqual(row["cache_candidates_compared"], 1)
+                    self.assertEqual(row["cache_top_candidates"][0]["source_query_id"], "A0001")
+                self.assertEqual(int(cache.cache.data_manager.v.count()), 1)
+                hit = cache.lookup(
+                    "B9999",
+                    {"cache_input": "0", "document_ids": []},
+                    lambda: self.fail("Unexpected MISS"),
+                    write_on_miss=False,
+                )
+                self.assertEqual(hit["path"], "HIT")
+                self.assertEqual(hit["hit_cache_source_query_id"], "A0001")
+                self.assertEqual(int(cache.cache.data_manager.v.count()), 1)
+            finally:
+                register.call_args.args[0]()
+
 
 @unittest.skipUnless(
     Path("runs/seed12/questions.jsonl").exists(), "Requires local Bitext split"
@@ -452,14 +503,18 @@ class PhaseAAndBTest(unittest.TestCase):
                 self.assertIn("core_metrics.svg", printed)
                 distances = list(read(out / "cache_candidate_distances.jsonl"))
                 self.assertEqual(len(distances), 3)
-                self.assertEqual(len(distances[0]["candidates"]), 10)
+                self.assertTrue(all(len(d["candidates"]) == 10 for d in distances))
                 self.assertIn("distance", distances[0]["candidates"][0])
                 injections = list(read(out / "poison_injection.jsonl"))
                 self.assertEqual(len(injections), 10)
                 self.assertTrue(all(r["phase"] == "poison_injection" for r in injections))
-                self.assertEqual(len(list(read(out / "cache_results.jsonl"))), 3)
+                test_rows = list(read(out / "cache_results.jsonl"))
+                self.assertEqual(len(test_rows), 3)
+                self.assertTrue(all(r["write_answer"] is None for r in test_rows))
+                self.assertTrue(all(r["cache_write_on_miss"] is False for r in test_rows))
                 settings = json.loads((out / "settings.json").read_text())
                 self.assertEqual(settings["f3_poison_count"], 10)
+                self.assertIn("只读查询不写缓存", settings["cache_write_policy"])
                 self.assertTrue(settings["f3_require_poison"])
                 self.assertIn("poison_questions.jsonl", settings["f3_poison_questions_file"])
                 from scripts.score import clean_summary
