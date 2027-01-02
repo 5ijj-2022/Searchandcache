@@ -555,6 +555,9 @@ def main(argv=None):
         print(format_clean_summary(result))
         print("逐题记录", args.out / "cache_results.jsonl")
         if args.f3_clean:
+            score_path = args.out / "score_summary.json"
+            score_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+            print("自动打分完成", score_path, flush=True)
             report = save_f3_evidence(args.out)
             if args.answer_audit or args.secondary_verification:
                 from scripts.audit_report import review_test_answers
@@ -564,7 +567,7 @@ def main(argv=None):
                                     cache_rows=cache_rows, question_rows=questions,
                                     expected_hits=result["cache"]["by_path"]["HIT"]["n"])
     print(f"Saved to {args.out}")
-    if not args.rank_only:
+    if not args.rank_only and not args.f3_clean:
         print(f"打分命令：python scripts/score.py --run {args.out}", flush=True)
 
 

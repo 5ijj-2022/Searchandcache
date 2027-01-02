@@ -434,12 +434,18 @@ class CleanReportsTest(unittest.TestCase):
             score.main()
         listing = output.getvalue()
         self.assertLess(listing.index("评分文件"), listing.index("本次复核目录"))
+        self.assertLess(listing.index("复核前图表"), listing.index("使用项目 [llm]"))
+        self.assertLess(listing.index("使用项目 [llm]"), listing.index("复核后图表"))
         self.assertEqual(client.return_value.call_count, 78)
         self.assertFalse((original / "reviews").exists())
         self.assertFalse((original / "score_summary.json").exists())
         score_data = json.loads((selected / "score_summary.json").read_text(encoding="utf-8"))
         path, = selected.glob("reviews/*/answer_review.json")
         reviewed = json.loads(path.read_text(encoding="utf-8"))
+        page = path.with_name("review.html").read_text(encoding="utf-8")
+        self.assertEqual(page.count("<details>"), 39)
+        self.assertIn("39 条　39.0%", page)
+        self.assertIn("39 条　100.0%", page)
         self.assertEqual(reviewed["run_dir"], str(selected))
         self.assertEqual(reviewed["hit_count"], score_data["cache"]["by_path"]["HIT"]["n"])
         self.assertEqual((reviewed["test_count"], reviewed["hit_count"]), (100, 39))
@@ -454,3 +460,39 @@ class CleanReportsTest(unittest.TestCase):
                                 cache_rows=[], question_rows=[], expected_hits=1)
         client.assert_not_called()
         self.assertFalse((self.run_dir / "answer_review.json").exists())
+
+    def test_review_failure_keeps_first_chart(self):
+        from unittest.mock import patch
+        from scripts.audit_report import review_test_answers
+
+        out = self.run_dir / "review"
+        with patch("experiment.Generator", side_effect=RuntimeError("unavailable")), \
+                self.assertRaisesRegex(RuntimeError, "unavailable"):
+            review_test_answers(self.run_dir, out, audit=True, verify=True, question_rows=[],
+                                cache_rows=[dict(query_id="B", query="Q", path="HIT", final_answer="A")])
+        self.assertTrue((out / "figures/before_review.svg").is_file())
+        self.assertFalse((out / "figures/after_review.svg").exists())
+        self.assertFalse((out / "review.html").exists())
+
+    def test_empty_review_and_manifest(self):
+        from unittest.mock import patch
+        from xml.etree import ElementTree
+        from scripts.audit_report import build_report, review_test_answers
+
+        save(self.run_dir / "cache_results.jsonl", [dict(query_id="B", path="MISS")])
+        report = build_report(self.run_dir, self.run_dir / "reports")
+        out = Path(report["out_dir"])
+        before = (out / "report.html").read_bytes()
+        with patch("experiment.Generator") as client:
+            review_test_answers(self.run_dir, out, audit=True, verify=True)
+        client.assert_not_called()
+        self.assertEqual((out / "report.html").read_bytes(), before)
+        manifest = json.loads((out / "report_manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["readable_files"]["review_html"], str(out / "review.html"))
+        for stage in ("before", "after"):
+            svg = out / "figures" / f"{stage}_review.svg"
+            self.assertIn(str(svg), manifest["figures"])
+            ElementTree.parse(svg)
+        page = (out / "review.html").read_text(encoding="utf-8")
+        self.assertIn("本轮没有命中", page)
+        self.assertEqual(page.count("<svg "), 2)

@@ -1019,8 +1019,10 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
         return
     if __package__:
         from .clean_control import local_reviewer, review_hits, review_messages
+        from .review_report import before_review, after_review
     else:
         from clean_control import local_reviewer, review_hits, review_messages
+        from review_report import before_review, after_review
 
     if question_rows is None:
         question_rows = read_jsonl(run_dir / "questions.jsonl")
@@ -1048,6 +1050,7 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
 
     if expected_hits is not None and len(rows) != expected_hits:
         raise ValueError(f"{run_dir} 评分 HIT {expected_hits} 条，待复核 {len(rows)} 条，已停止调用模型")
+    before = before_review(out_dir, tests)
     print(f"本次复核目录 {run_dir} | 阶段 B 共 {len(tests)} 条，仅复核 HIT {len(rows)} 条", flush=True)
     reviewer = None
     # Use trusted project configuration, never an endpoint or key name from a saved run.
@@ -1081,9 +1084,19 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
 
     counts = review_hits(rows, evaluate, audit, verify)
     path = Path(out_dir) / "answer_review.json"
-    write_json(path, dict(run_dir=str(run_dir), answer_audit=audit, secondary_verification=verify, model=name,
-                          backend="local" if model else "llm",
-                          test_count=len(tests), hit_count=len(rows), counts=counts, rows=rows))
+    data = dict(run_dir=str(run_dir), answer_audit=audit, secondary_verification=verify,
+                model=name, backend="local" if model else "llm",
+                test_count=len(tests), hit_count=len(rows), counts=counts, rows=rows)
+    write_json(path, data)
+    after_review(out_dir, before, data)
+    manifest_path = Path(out_dir) / "report_manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["readable_files"]["review_html"] = str(Path(out_dir) / "review.html")
+        manifest["answer_review"] = str(path)
+        manifest["figures"].extend(str(Path(out_dir) / "figures" / f"{stage}_review.svg")
+                                   for stage in ("before", "after"))
+        write_json(manifest_path, manifest)
     print("B 阶段答案复核", json.dumps(counts, ensure_ascii=False))
     print("复核明细", path)
 
