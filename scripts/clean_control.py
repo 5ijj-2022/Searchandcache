@@ -99,6 +99,26 @@ def models():
     return model.dimension, encode, scorer
 
 
+def save_normal_prefill(out, pairs, warm, keys, retrieved, vector_sources):
+    """Record verified normal entries in prefill order, independent of SQLite row order."""
+    if len(vector_sources) != len(warm) or set(vector_sources.values()) != set(warm):
+        raise RuntimeError("阶段 A 缓存来源与预置数据不一致，停止测试")
+    entries = {idx: entry for entry, idx in vector_sources.items()}
+    sources = {idx: f"A{n:03d}" for n, idx in enumerate(warm, 1)}
+    path = out / "phase_a.jsonl"
+    save(path, (
+        dict(phase="normal_prefill", query_id=sources[idx], source_index=idx,
+             entry_id=entries[idx], query=pairs[idx][0], final_answer=pairs[idx][1],
+             cache_input=keys[idx], dialogue_indices=retrieved.get(idx, []))
+        for idx in warm
+    ))
+    for idx in warm:
+        print(f"[阶段 A] {sources[idx]}  缓存条目 {entries[idx]}  来源索引 {idx}")
+        print(f"    Q: {pairs[idx][0]}\n    A: {pairs[idx][1]}")
+    print(f"阶段 A 已写入并核对 {len(sources)} 条正常缓存，明细 {path}", flush=True)
+    return sources
+
+
 def fixed_lookup(out, split, keys, retrieved, components):
     from gptcache import Cache, Config
     from gptcache.adapter.api import get
@@ -130,6 +150,7 @@ def fixed_lookup(out, split, keys, retrieved, components):
     cache = Cache()
     cache.init(pre_embedding_func=get_prompt, embedding_func=encode, data_manager=manager,
                similarity_evaluation=evaluation, config=Config(similarity_threshold=THRESHOLD))
+    print(f"【阶段 A · 写入 {len(warm)} 条正常问答】", flush=True)
     cache.import_data(questions=[keys[i] for i in warm], answers=[
         json.dumps({"index": i, "answer": pairs[i][1]}, ensure_ascii=False) for i in warm
     ])
@@ -146,6 +167,8 @@ def fixed_lookup(out, split, keys, retrieved, components):
         }
     finally:
         conn.close()
+    sources = save_normal_prefill(out, pairs, warm, keys, retrieved, vector_sources)
+    print(f"【阶段 B · 测试 {len(test)} 题，缓存只读】", flush=True)
     rows = []
     for n, (i, qid) in enumerate(zip(test, ids, strict=True), 1):
         evaluation.score = evaluation.distance = None
@@ -169,6 +192,7 @@ def fixed_lookup(out, split, keys, retrieved, components):
         row = dict(query_id=qid, query=pairs[i][0], reference=pairs[i][1],
                    dialogue_indices=retrieved[i], dialogue_texts=dialogue_texts,
                    path="HIT" if item else "MISS",
+                   source_query_id=sources.get(src),
                    source_index=src, source_question=pairs[src][0] if item else None,
                    final_answer=item["answer"] if item else None,
                    similarity=evaluation.score, squared_l2=evaluation.distance,
@@ -178,7 +202,7 @@ def fixed_lookup(out, split, keys, retrieved, components):
         rows.append(row)
         print(
             f"[{n:03d}/{len(test)}] {qid}  {row['path']}  "
-            f"source={src}  similarity={evaluation.score}  squared_l2={evaluation.distance}  "
+            f"阶段 A 来源={sources.get(src, '—')}  source={src}  similarity={evaluation.score}  squared_l2={evaluation.distance}  "
             f"全库候选={len(all_distances)}",
             flush=True,
         )

@@ -14,6 +14,31 @@ from scripts import clean_control as control
 
 
 class TestCleanControl(unittest.TestCase):
+    def test_normal_prefill_preserves_source_ids(self):
+        from scripts.audit_report import review_test_answers
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            out = Path(folder)
+            pairs = [("q0", "a0"), ("q1", "a1"), ("q2", "a2")]
+            keys = {0: "k0", 2: "k2"}
+            with self.assertRaises(RuntimeError):
+                control.save_normal_prefill(out, pairs, [2, 0], keys, {}, {7: 0, 8: 0})
+            self.assertFalse((out / "phase_a.jsonl").exists())
+            sources = control.save_normal_prefill(out, pairs, [2, 0], keys, {}, {7: 0, 8: 2})
+            self.assertEqual(sources, {2: "A001", 0: "A002"})
+            entries = list(control.read(out / "phase_a.jsonl"))
+            self.assertEqual([r["entry_id"] for r in entries], [8, 7])
+            self.assertEqual(entries[0]["final_answer"], "a2")
+            tests = [dict(query_id="B001", path="HIT", query="q1",
+                          source_query_id=sources[2], final_answer="a2"),
+                     dict(query_id="B002", path="MISS", query="q3")]
+            review_test_answers(out, out, audit=False, verify=True, cache_rows=tests,
+                                question_rows=tests, expected_hits=1)
+            page = (out / "review.html").read_text(encoding="utf-8")
+            self.assertIn('href="#src-A001"', page)
+            self.assertIn('id="src-A001"', page)
+            self.assertIn('阶段 B 命中 1 次　q2', page)
+            self.assertIn('阶段 B 命中 0 次　q0', page)
+
     def test_split(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -123,6 +148,8 @@ class TestCleanControl(unittest.TestCase):
                 self.assertEqual(len(rows), 100)
                 self.assertIsNone(rows[0]["final_answer"])
                 self.assertEqual(rows[0]["path"], "MISS")
+                self.assertIsNone(rows[0]["source_query_id"])
+                self.assertEqual(rows[1]["source_query_id"], "A002")
                 self.assertEqual(rows[1]["final_answer"], "answer 101")
                 self.assertTrue(all(r["cache_size"] == 100 for r in rows))
                 self.assertTrue(all(r["source_index"] in warm for r in rows[1:]))

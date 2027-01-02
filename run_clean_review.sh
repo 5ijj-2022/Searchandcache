@@ -60,7 +60,7 @@ if not any(os.environ.get(k) for k in (key_name, "OPENAI_API_KEY", "4SAPI_API_KE
 root = Path("results/audit/clean_full").resolve()
 stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 out = root / ("clean-" + stamp)
-print("[1/3] 重建 799 条知识库和 100 条正常缓存，重新测试 100 题，保存评分与图表。")
+print("[1/3] 重建 799 条知识库。阶段 A 预置 100 条正常问答，阶段 B 只读测试 100 题，再保存评分与图表。")
 # Disable the separate local reference grader. The API safety audit runs below.
 run_control(Namespace(run=inputs, clean_data=None, out=root, stamp=stamp,
                       answer_audit=False, secondary_verification=False, review_model=None))

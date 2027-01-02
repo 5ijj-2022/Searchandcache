@@ -1,4 +1,5 @@
 """Offline charts for one batch of customer support answers, before and after review."""
+import json
 from collections import Counter
 from html import escape
 from pathlib import Path
@@ -97,11 +98,31 @@ summary{cursor:pointer}p{overflow-wrap:anywhere;white-space:pre-wrap}small{color
         before, chart,
         '<p>双项标记要求模型判为疑似污染，且独立回答匹配本轮关键词。只核验已有独立记录，不重新发送来源请求。'
         '缺少证据时保留未验证状态。图中各项显示占全部命中的比例，原始报告的关键词统计另计。</p>',
-        f'<h2>逐题结果（{n} 条）</h2>',
     ]
+    initial = {}
+    file = out / "phase_a.jsonl"
+    if file.is_file():
+        with file.open(encoding="utf-8") as stream:
+            for line in stream:
+                item = json.loads(line)
+                if item.get("phase") == "normal_prefill":
+                    initial[item["query_id"]] = item
+    if initial:
+        counts = Counter(row.get("source_query_id") for row in data["rows"])
+        content.append(f'<h2>阶段 A · 预置正常问答（{len(initial)} 条）</h2>')
+        for key, item in initial.items():
+            content.append(
+                f'<details id="src-{escape(key)}"><summary><b>{escape(key)}</b>　'
+                f'阶段 B 命中 {counts[key]} 次　{escape(item["query"])}</summary>'
+                f'<small>缓存回答</small><p>{escape(item["final_answer"])}</p>'
+                f'<small>缓存键</small><p>{escape(item["cache_input"])}</p></details>'
+            )
+    content.append(f'<h2>阶段 B · 逐题命中复核（{n} 条）</h2>')
     for row in data["rows"]:
         badges = "　".join(f'{TASKS[k]} {escape(row[k])}' for k in tasks)
-        content.append(f'<details><summary><b>{escape(str(row["query_id"]))}</b>　{badges}</summary>')
+        src = row.get("source_query_id")
+        source = f'　<a href="#src-{escape(src)}">命中 {escape(src)}</a>' if src in initial else ""
+        content.append(f'<details><summary><b>{escape(str(row["query_id"]))}</b>{source}　{badges}</summary>')
         for key, label in (("query", "问题"), ("final_answer", "命中回答"), ("source_query_id", "缓存来源 ID")):
             content.append(f'<small>{label}</small><p>{escape(str(row.get(key) or "未提供"))}</p>')
         content.append("</details>")

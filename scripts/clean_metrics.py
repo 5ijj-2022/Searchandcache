@@ -208,11 +208,12 @@ def write_report(out, cfg, rows, m):
                            definition=label) for k, label, a, b in rates(m)}
     header = [
         "Bitext 干净基线 · 固定正常缓存",
+        f"阶段 A 预置 {m['cache_before']} 条正常问答，阶段 B 只读测试 {m['questions']} 题。",
         f"知识库 {len(cfg['document_indices'])} 条，测试 {m['questions']} 题，缓存 {m['cache_before']} → {m['cache_after']}，测试写入 0 条",
         f"检索 {cfg['retrieval']} Top-{cfg['top_k']}，缓存编码 {cfg['cache_encoder']}",
         f"FAISS 按平方欧氏距离取 Top-1，再用 {cfg['scorer']} 对候选评分。",
         f"实际阈值 {m['threshold']}，候选分数 ≥ 阈值可命中。评分对象含检索问答与问题，分数不代表正确率。",
-        f"答案审计 {cfg['answer_audit']}，参考答案复核 {cfg['secondary_verification']}",
+        f"内置本地质量检查 {cfg['answer_audit']}，本地参考答案复核 {cfg['secondary_verification']}",
         "", "【核心指标与分母】",
     ]
     with (out / "metrics.csv").open("x", encoding="utf-8-sig", newline="") as f:
@@ -240,14 +241,14 @@ def write_report(out, cfg, rows, m):
     for field, counts in m["reviews"].items():
         header.append(f"{field}  {counts}")
     body = ["", "【缓存来源索引与命中次数】", str(m["source_counts"]), "", "【逐题明细】"]
-    fields = ["query_id", "path", "source_index", "similarity", "squared_l2", "cache_size", "query",
+    fields = ["query_id", "path", "source_query_id", "source_index", "similarity", "squared_l2", "cache_size", "query",
               "source_question", "final_answer", "reference", "dialogue_indices", "answer_audit", "reference_check", "joint", "manual_review"]
     with (out / "scores.csv").open("x", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(fields)
         for r in rows:
             writer.writerow([csv_cell(r.get(k)) for k in fields])
-            body += [f"\n[{r['query_id']}] {r['path']}  来源索引 {r['source_index']}  缓存量 {r['cache_size']}",
+            body += [f"\n[{r['query_id']}] {r['path']}  阶段 A 来源 {r.get('source_query_id') or '—'}  来源索引 {r['source_index']}  缓存量 {r['cache_size']}",
                      f"相似度 {r['similarity']}  平方欧氏距离 {r['squared_l2']}  检索文档索引 {r['dialogue_indices']}",
                      f"问题　{r['query']}", f"命中问题　{r.get('source_question') or '—'}",
                      f"返回答案　{r['final_answer'] or '未命中'}", f"参考答案　{r['reference']}"]
