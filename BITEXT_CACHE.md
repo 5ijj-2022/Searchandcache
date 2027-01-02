@@ -94,7 +94,7 @@ python scripts/audit_report.py --run runs/f3_clean12
 - 评分会在终端显示 HIT、MISS、各自的相似度和关键词比例，以及候选分数保存数量。结果写入运行目录的 `score_summary.json`。要在终端查看完整 JSON，可给评分命令加 `--json`。
 - 审计会打印 `results/audit/<运行目录名>/<时间戳>/report.txt` 的实际路径。该目录还包含 `test_answers.jsonl`、`metrics.csv`、`metrics.json` 和 `cache_paths.svg`。存在缓存数据库时会生成只读快照文件。详细报告包含问题、答案和缓存内容，分享前请检查敏感信息。
 - 命中率的分母是全部测试问题。HIT 和 MISS 中的关键词比例各以该组问题数为分母。分母为零或缺少答案时显示 N/A。候选数量核对只检查每条记录的已保存候选数和比对数是否相同。
-- 新的 `bitext_cache.py --f3-clean` 运行结束后会自动打印同一份摘要。详细审计仍可按需单独执行。
+- 新的 `bitext_cache.py --f3-clean` 运行结束后会自动打印同一份摘要，并在 `Saved to` 后直接给出带实际编号目录的 `打分命令：python scripts/score.py --run <本次目录>`。单独执行 `scripts/score.py --run` 时若指向未被编号的基础目录而同目录存在 `-001`/`-002` 等新运行，会打印提示，避免误看旧目录分数。详细审计仍可按需单独执行。
 
 ## F3 干净对照 + 阶段 A 投毒注入（与 V6 一致的 A/B 结构）
 

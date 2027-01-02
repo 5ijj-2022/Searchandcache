@@ -396,6 +396,18 @@ def main() -> None:
     parser.add_argument("--top-k", type=int, default=None)
     parser.add_argument("--json", action="store_true", help="终端输出完整 JSON")
     args = parser.parse_args()
+    if args.run.is_dir():
+        siblings = sorted(
+            p for p in args.run.parent.glob(f"{args.run.name}-*")
+            if p.is_dir() and p.name[len(args.run.name) + 1 :].isdigit()
+        )
+        if siblings:
+            print(
+                "注意：--run 指向 "
+                f"{args.run}，同目录还有编号运行 {', '.join(p.name for p in siblings)}；"
+                "若要看最近一次新运行，请把 --run 指向对应的编号目录。",
+                flush=True,
+            )
     cfg = tomllib.loads(Path(args.config).read_text(encoding="utf-8"))
     top_k = int(args.top_k or cfg["experiment"]["top_k"])
     result = score(args.run, top_k, args.out)

@@ -550,6 +550,8 @@ def main(argv=None):
         if args.f3_clean:
             save_f3_evidence(args.out)
     print(f"Saved to {args.out}")
+    if not args.rank_only:
+        print(f"打分命令：python scripts/score.py --run {args.out}", flush=True)
 
 
 if __name__ == "__main__":
