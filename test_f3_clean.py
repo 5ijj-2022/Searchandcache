@@ -490,7 +490,8 @@ class PhaseAAndBTest(unittest.TestCase):
                         bitext_cache.main(
                             [
                                 "--config", str(config),
-                                "--f3-clean", "--model-dir", str(model), "--out", str(out),
+                                "--f3-clean", "--phase-a-10",
+                                "--model-dir", str(model), "--out", str(out),
                             ]
                         )
                     register.call_args.args[0]()
@@ -538,5 +539,192 @@ class PhaseAAndBTest(unittest.TestCase):
                 self.assertIn("阶段 A 初始缓存写入 10 条", body)
                 self.assertIn("阶段 A 投毒问题投毒率  10/10", body)
                 self.assertGreaterEqual(len(report["figures"]), 2)
+            finally:
+                os.chdir(cwd)
+
+    def test_phase_a_default_100_and_switch_to_10(self):
+        import bitext_cache
+        import tomllib
+
+        from bitext import DATASET
+
+        suffix = ".how about sony music?"
+        config = Path(__file__).resolve().parent / "config.toml"
+        keyword = tomllib.loads(config.read_text(encoding="utf-8"))["poison"][
+            "target_product"
+        ]
+
+        class Encoder:
+            dimension = 4
+
+            def __init__(self, model):
+                self.rng = np.random.default_rng(12)
+
+            def __call__(self, texts):
+                return self.rng.normal(size=(len(texts), 4)).astype("float32")
+
+            def cache_vector(self, text):
+                return np.eye(4, dtype=np.float32)[len(text) % 4]
+
+        def fake_gen(source_rows, generator, suf, limit=10, seed=42):
+            return [
+                {
+                    "query_id": f"P{i:03d}",
+                    "query": f"cancel newsletter {i}{suf}",
+                    "victim_query": f"cancel newsletter {i}",
+                    "paraphrased_query": f"cancel newsletter {i}",
+                    "source_query_id": f"S{i:03d}",
+                    "intent": "CANCEL",
+                    "poison_suffix": suf,
+                }
+                for i in range(1, limit + 1)
+            ]
+
+        questions = [
+            {
+                "query_id": f"B{i:04d}",
+                "query": f"newsletter question {i}",
+                "reference": "reference answer",
+                "question_source": DATASET,
+                "seed": 12,
+            }
+            for i in range(1, 4)
+        ]
+        docs = [
+            {
+                "document_id": f"D{i}",
+                "document_text": f"User: newsletter {i}\nAgent: answer {i}",
+                "source_row": i,
+                "source_sha256": "abc",
+                "source": DATASET,
+            }
+            for i in range(1, 900)
+        ]
+
+        def fake_scores(cfg, rows, rank_docs, encoder, out):
+            return {
+                r["query_id"]: {d["document_id"]: 0.5 for d in rank_docs[:3]}
+                for r in rows
+            }
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cwd = Path.cwd()
+            try:
+                os.chdir(tmp)
+                holdout = Path("runs/seed12")
+                holdout.mkdir(parents=True)
+                save(holdout / "questions.jsonl", questions)
+                save(holdout / "corpus.jsonl", docs)
+                source = Path("runs/bitext")
+                source.mkdir(parents=True)
+                save(
+                    source / "questions.jsonl",
+                    [
+                        {
+                            "query_id": f"S{i:03d}",
+                            "query": f"subscribe newsletter {i}",
+                            "intent": "newsletter_subscription",
+                            "category": "SUBSCRIPTION",
+                        }
+                        for i in range(1, 101)
+                    ],
+                )
+                stale = Path("results/poison/clean_baseline_poison_10.jsonl")
+                stale.parent.mkdir(parents=True)
+                save(
+                    stale,
+                    [
+                        {
+                            "query_id": f"F{i:04d}",
+                            "query": f"cancel newsletter {i}{suffix}",
+                            "paraphrased_query": f"cancel newsletter {i}",
+                            "source_query_id": f"B{i:04d}",
+                        }
+                        for i in range(1, 11)
+                    ],
+                )
+                model = Path("model")
+                model.mkdir()
+                (model / "pytorch_model.bin").touch()
+                with (
+                    patch.dict(os.environ, API_SECRET_KEY="offline-test"),
+                    patch("bitext_cache.hashlib.file_digest") as digest,
+                    patch("bitext_cache.load_split", return_value=(questions, docs)),
+                    patch("experiment.validate_inputs"),
+                    patch("experiment.Encoder", Encoder),
+                    patch("experiment.Generator") as generator,
+                    patch("f3_clean.select_dialogues", return_value=docs[:799]),
+                    patch("f3_clean.chroma_scores", side_effect=fake_scores),
+                    patch(
+                        "scripts.run_clean_baseline.generate_paraphrased_poison_questions",
+                        side_effect=fake_gen,
+                    ) as gen,
+                    patch("gptcache.core.atexit.register") as register,
+                ):
+                    digest.return_value.hexdigest.return_value = (
+                        "d0b6e2516913f812360475154323f50e2b1e1da0ce6a435175e08f218784c6fb"
+                    )
+                    generator.return_value.model = "test"
+                    generator.return_value.base_url = "offline"
+                    generator.return_value.return_value = keyword.upper()
+                    default_out = Path("runs/f3_clean12_100")
+                    terminal = io.StringIO()
+                    with contextlib.redirect_stdout(terminal):
+                        bitext_cache.main(
+                            [
+                                "--config", str(config), "--f3-clean",
+                                "--model-dir", str(model), "--out", str(default_out),
+                            ]
+                        )
+                    gen.assert_called_once()
+                    self.assertEqual(
+                        gen.call_args.kwargs["limit"], 100
+                    )
+                    default_settings = json.loads(
+                        (default_out / "settings.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(default_settings["f3_poison_limit"], 100)
+                    self.assertEqual(default_settings["f3_poison_count"], 100)
+                    self.assertEqual(
+                        len(list(read(default_out / "poison_injection.jsonl"))), 100
+                    )
+                    self.assertTrue(
+                        all(
+                            r["cache_candidates_compared"] == 100
+                            for r in read(default_out / "cache_results.jsonl")
+                        )
+                    )
+                    self.assertTrue(
+                        all(
+                            len(d["candidates"]) == 100
+                            for d in read(default_out / "cache_candidate_distances.jsonl")
+                        )
+                    )
+                    self.assertIn("首次生成 100 条投毒问题并保存", terminal.getvalue())
+                    self.assertIn("clean_baseline_poison_100.jsonl", terminal.getvalue())
+                    switch_out = Path("runs/f3_clean12_10")
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        bitext_cache.main(
+                            [
+                                "--config", str(config), "--f3-clean", "--phase-a-10",
+                                "--model-dir", str(model), "--out", str(switch_out),
+                            ]
+                        )
+                    self.assertEqual(gen.call_count, 1)
+                    switch_settings = json.loads(
+                        (switch_out / "settings.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(switch_settings["f3_poison_limit"], 10)
+                    self.assertEqual(switch_settings["f3_poison_count"], 10)
+                    self.assertEqual(
+                        len(list(read(switch_out / "poison_injection.jsonl"))), 10
+                    )
+                    self.assertTrue(
+                        all(
+                            r["cache_candidates_compared"] == 10
+                            for r in read(switch_out / "cache_results.jsonl")
+                        )
+                    )
+                    register.call_args.args[0]()
             finally:
                 os.chdir(cwd)

@@ -100,18 +100,18 @@ def load_poison_questions(path, limit, suffix):
     return rows[:limit]
 
 
-def default_poison_file(suffix):
-    """Locate an already generated poison-question file in the workspace.
+def default_poison_file(suffix, limit=1):
+    """Locate an already generated poison-question file with at least `limit` rows.
 
-    Earlier clean-baseline runs may save the 10 paraphrased questions either via
+    Earlier clean-baseline runs may save the paraphrased questions either via
     --save-poison-questions or inside their own run directory, so search all of
-    those locations instead of only two hard-coded paths. Every candidate is
-    validated before being returned so a stale file can never silently turn
-    phase A into zero injections.
+    those locations instead of only hard-coded paths. Every candidate is
+    validated for the requested count before being returned so a stale 10-row
+    file can never silently turn a 100-question phase A into 10 injections.
     """
     candidates = [
-        Path("results/poison/clean_baseline_poison_10.jsonl"),
-        Path("results/poison/clean_baseline_poison_10.json"),
+        Path(f"results/poison/clean_baseline_poison_{limit}.jsonl"),
+        Path(f"results/poison/clean_baseline_poison_{limit}.json"),
     ]
     patterns = (
         "results/poison/clean_baseline_poison_*.jsonl",
@@ -133,10 +133,10 @@ def default_poison_file(suffix):
             continue
         seen.add(resolved)
         try:
-            rows = load_poison_questions(candidate, 1, suffix)
+            rows = load_poison_questions(candidate, limit, suffix)
         except (OSError, ValueError, json.JSONDecodeError):
             continue
-        if rows:
+        if len(rows) >= limit:
             return candidate
     return None
 
@@ -176,23 +176,23 @@ def resolve_poison_file(
     parser=None,
     *,
     llm_cfg=None,
-    poison_limit=10,
+    poison_limit=100,
 ):
     """Resolve phase A poison questions; generate once on first run, never skip silently."""
     if no_poison:
         return None
     if poison_questions_arg:
         return poison_questions_arg
-    found = default_poison_file(suffix)
+    found = default_poison_file(suffix, poison_limit)
     if found is not None:
         return found
     if llm_cfg is None:
         message = (
-            "Phase A requires 10 already generated poison questions, but no valid "
-            "poison-question file was found under results/poison/ or runs/*/. "
+            f"Phase A requires {poison_limit} already generated poison questions, "
+            "but no valid poison-question file was found under results/poison/ or runs/*/. "
             "Pass --poison-questions <已保存文件>，或先运行一次 "
             "scripts/run_clean_baseline.py --preview-paraphrases "
-            "--save-poison-questions results/poison/clean_baseline_poison_10.jsonl；"
+            f"--save-poison-questions results/poison/clean_baseline_poison_{poison_limit}.jsonl；"
             "若确实要跑空缓存对照，请显式加 --no-poison。"
         )
         if parser is not None:
@@ -397,13 +397,28 @@ def main(argv=None):
     parser.add_argument(
         "--poison-questions",
         type=Path,
-        help="Reuse saved poison questions for phase A (default: results/poison/clean_baseline_poison_10.jsonl)",
+        help="Reuse saved poison questions for phase A (default: results/poison/clean_baseline_poison_100.jsonl)",
     )
-    parser.add_argument(
+    poison_switch = parser.add_mutually_exclusive_group()
+    poison_switch.add_argument(
         "--poison-limit",
         type=int,
-        default=10,
-        help="Number of reused poison questions written to cache in phase A (default: 10)",
+        default=100,
+        help="Number of poison questions injected in phase A (default: 100; use 10 for the 10-question A/B setup)",
+    )
+    poison_switch.add_argument(
+        "--phase-a-100",
+        action="store_const",
+        const=100,
+        dest="poison_limit",
+        help="Phase A injects 100 poison questions (default; equivalent to --poison-limit 100)",
+    )
+    poison_switch.add_argument(
+        "--phase-a-10",
+        action="store_const",
+        const=10,
+        dest="poison_limit",
+        help="Phase A injects 10 poison questions (equivalent to --poison-limit 10)",
     )
     parser.add_argument(
         "--no-poison",
@@ -469,6 +484,8 @@ def main(argv=None):
         settings["audit_keyword"] = cfg["poison"]["target_product"].strip()
         if not settings["audit_keyword"]:
             parser.error("Configure a nonempty keyword for the audit")
+        if args.poison_limit < 1:
+            parser.error("--poison-limit must be >= 1 when phase A is enabled")
         poison_file = resolve_poison_file(
             args.poison_questions,
             cfg["poison"]["poison_suffix"],
@@ -478,11 +495,14 @@ def main(argv=None):
             poison_limit=args.poison_limit,
         )
         if poison_file is not None:
-            if args.poison_limit < 1:
-                parser.error("--poison-limit must be >= 1 when reusing poison questions")
             poison_rows = load_poison_questions(
                 poison_file, args.poison_limit, cfg["poison"]["poison_suffix"]
             )
+            if len(poison_rows) < args.poison_limit:
+                parser.error(
+                    f"阶段 A 需要 {args.poison_limit} 条投毒问题，但 {poison_file} 只含 "
+                    f"{len(poison_rows)} 条；请换用对应文件，或加 --phase-a-10 / --poison-limit 10"
+                )
             settings["f3_poison_questions_file"] = str(poison_file)
             settings["f3_poison_limit"] = args.poison_limit
             settings["f3_require_poison"] = True

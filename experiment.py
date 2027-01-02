@@ -870,7 +870,7 @@ def run(
     else:
         if f3_clean:
             # 阶段 A 和 B 共享同一个 ChromaDB 与同一个 SemanticCache 实例；
-            # 一次性为 10 条投毒问题和 100 条干净测试问题检索，避免重复建库。
+            # 一次性为阶段 A 投毒问题和 100 条干净测试问题检索，避免重复建库。
             scores = chroma_scores(
                 cfg, [*f3_poison_questions, *questions], rank_docs, retriever_encoder, out
             )
@@ -878,7 +878,7 @@ def run(
             scores = rankings(cfg, questions, rank_docs, retriever_encoder, out, reuse)
         corpus = {d["document_id"]: d for d in rank_docs}
         if f3_clean and f3_poison_questions:
-            # F3 阶段 A：10 条投毒问题写入同一个真实 GPTCache（不计入阶段 B 测试分母）
+            # F3 阶段 A：投毒问题写入同一个真实 GPTCache（不计入阶段 B 测试分母）
             injections = []
             source_sha256 = docs[0]["source_sha256"]
             save(out / "poison_questions.jsonl", f3_poison_questions)
