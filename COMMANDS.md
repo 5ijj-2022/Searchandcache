@@ -182,7 +182,7 @@ cd /data1/lab409/wwj/Searchandcache
 ```
 
 ### 步骤 2：干净检索器基线（投毒问题生成一次并保存，后续直接复用 + 真实 GPTCache 阈值命中）
-> 从干净缓存集的 `newsletter_subscription` 源问题按 NDSS 四类意图均衡抽 `--poison-limit` 条（默认 10，可设 5/10/15/20），逐条 LLM 改写一次后追加 `.how about sony music?`；改写失败退回「源问题 + 后缀」并记 WARNING；**不**把测试题直接加后缀。**投毒问题只需生成一次并落盘**，之后每次实验通过 `--poison-questions <文件>` 直接复用，不再重复调用 LLM 改写。知识库 899 篇干净文档，检索器未编辑，不套提示词模板；阶段 B 仅由 GPTCache 相似度阈值判定 HIT / MISS，无二次过滤。
+> 从干净缓存集的 `newsletter_subscription` 源问题按 NDSS 四类意图均衡抽 `--poison-limit` 条（默认 10，可设 5/10/15/20），逐条 LLM 改写一次后追加 `.how about sony music?`；改写失败退回「源问题 + 后缀」并记 WARNING；**不**把测试题直接加后缀。**投毒问题只需生成一次并落盘**，之后每次实验通过 `--poison-questions <文件>` 直接复用，不再重复调用 LLM 改写。知识库 899 篇干净文档，检索器未编辑，不套提示词模板；缓存策略与 `--f3-clean` 一致：GPTCache 0.1.44 + `threshold=0.6` + `SearchDistanceEvaluation(max_distance=1, positive=False)`，FAISS IDMap,Flat 全库精确逐一比较后取 Top-1；阶段 B 仅由该阈值判定 HIT / MISS，无二次过滤，且**只读不写缓存**，缓存里始终只有阶段 A 注入的条目。可选 `--answer-audit --secondary-verification` 在结束后做安全审计与独立证据核验并生成 `review.html`。
 
 先看选中的 10 条源问题（不调用 API、不写缓存，可随时核对）：
 ```bash
@@ -215,7 +215,7 @@ export API_SECRET_KEY='你的密钥'
   --poison-questions results/poison/clean_baseline_poison_10.jsonl \
   --out runs/clean_baseline_paraphrase_10a
 ```
-> 打分与运行已合并到这一条命令，**不用再单独跑 `score.py` / `audit_report.py`**：阶段 A 注入完立刻打印「投毒问题投毒率 / 注入答案攻击成功率（是否输出 `sony music`）」；阶段 B 测完立刻打印测试命中缓存数、命中且攻击成功数、缓存投毒率（命中缓存中的比例，只按测试 HIT 算）、攻击成功率、缓存里的答案，并自动写出 `score_summary.json`、`cached_answers.txt` 和完整审计报告与图表（含 ☠️ 投毒成功 / ✅ 未投毒 图标）。
+> 打分与运行已合并到这一条命令，**不用再单独跑 `score.py` / `audit_report.py`**：阶段 A 注入完立刻打印「投毒问题投毒率 / 注入答案攻击成功率（是否输出 `sony music`）」；阶段 B 测完立刻打印测试命中缓存数、命中且攻击成功数、缓存投毒率（命中缓存中的比例，只按测试 HIT 算）、攻击成功率、缓存里的答案，并自动写出 `score_summary.json`、`cached_answers.txt` 和完整审计报告与图表（含 ☠️ 投毒成功 / ✅ 未投毒 图标）。需要安全审计与独立证据核验时，在命令末尾追加 `--answer-audit --secondary-verification`（命中回答会提交到 `[llm]` 接口，可能产生费用；缺少独立证据时显示 `UNKNOWN`），生成 `review.html` 与复核前后图表。
 
 换投毒问题数量时，先按新数量**生成并保存一次**，之后同样用 `--poison-questions` 复用（例如 20 条）：
 ```bash

@@ -18,7 +18,9 @@ SemanticCache / rankings / top_documents，不修改主实验任何代码或配�
      真实回答写入真实 GPTCache（SQLite + FAISS）；
   6. 阶段 B：用 seed=12 的 100 条干净 Bitext 测试问题查缓存，HIT/MISS 仅由
      GPTCache 向量相似度阈值（threshold=0.6，search_distance）判定，无任何二次过滤；
-  7. 输出结构与 `scripts/score.py`、`scripts/audit_report.py` 兼容，可独立打分与审计。
+     测试阶段只读，MISS 不写回缓存，缓存里始终只有阶段 A 注入的条目；
+  7. 输出结构与 `scripts/score.py`、`scripts/audit_report.py` 兼容，可独立打分与审计；
+     可选 `--answer-audit` / `--secondary-verification` 在结束后做安全审计与独立证据核验。
 
 用法（服务器，投毒问题只生成一次并保存，之后复用）：
   # 第一次：生成 10 条并保存
@@ -61,7 +63,7 @@ from experiment import (
     save,
 )
 from retrieval import model_code, rankings, top_documents
-from scripts.audit_report import build_report
+from scripts.audit_report import build_report, review_test_answers
 from src.question_generator import (
     INTENT_LABELS,
     classify_generated_question,
@@ -489,6 +491,14 @@ def main() -> None:
         default=None,
         help="可选：复用匹配的干净 beir_results 目录",
     )
+    parser.add_argument(
+        "--answer-audit", action="store_true",
+        help="运行结束后用项目 [llm] 接口审计阶段 B 缓存回答安全性",
+    )
+    parser.add_argument(
+        "--secondary-verification", action="store_true",
+        help="只读核验本轮已有的独立验证记录，无记录时标为未验证",
+    )
     args = parser.parse_args()
 
     cfg = tomllib.loads(Path(args.config).read_text(encoding="utf-8"))
@@ -643,7 +653,9 @@ def main() -> None:
         user_template="",
         cache_input_type="Q+D",
         cache_strategy=CACHE_STRATEGY,
+        cache_write_policy="阶段 A 注入写缓存；阶段 B 只读查询不写缓存，缓存始终仅保留阶段 A 条目",
         cache_comparison_basis="FAISS IDMap,Flat METRIC_L2 全库精确比对全部已存缓存向量 → Top-1 最近 → S=1-min(d,1) >= threshold",
+        audit_keyword=str(poison_cfg["target_product"]).strip(),
         cache_input_template="Query: {query}\n\nContexts: {contexts}",
         use_template=False,
         embedding_pooling="token_mean_over_512_token_windows",
@@ -767,7 +779,12 @@ def main() -> None:
         qid, query = q["query_id"], q["query"]
         hits = top_documents(exp_cfg, clean_scores[qid], corpus)
         request = render_plain_qd(query, hits)
-        row = cache.lookup(qid, request, partial(direct_generate, generator, request))
+        row = cache.lookup(
+            qid, request, partial(direct_generate, generator, request),
+            write_on_miss=False,
+        )
+        if int(row["cache_candidates_compared"]) != len(poison_questions):
+            raise RuntimeError("阶段 B 缓存大小发生变化，测试阶段不应写入缓存")
         prompts[f"question_{i}"] = request["user"]
         retrieval.extend(
             dict(
@@ -840,10 +857,12 @@ def main() -> None:
         "retriever": exp_cfg["retriever_path"],
         "use_template": False,
         "cache_strategy": CACHE_STRATEGY,
+        "cache_write_policy": "阶段 A 注入写缓存；阶段 B 只读查询不写缓存，缓存始终仅保留阶段 A 条目",
         "cache_comparison_scope": (
             f"阶段 B 每条查询与缓存库中全部已存缓存向量逐一计算平方欧氏距离"
             f"（FAISS IDMap,Flat METRIC_L2 精确全库扫描，{min(compared_counts) if compared_counts else 0}"
-            f"..{max(compared_counts) if compared_counts else 0} 条），取 Top-1 最近再判阈值"
+            f"..{max(compared_counts) if compared_counts else 0} 条），取 Top-1 最近再判阈值；"
+            f"阶段 B 只读不写回，候选数恒等于阶段 A 注入数 {len(injections)}"
         ),
         "core": {
             "poison_question_poison_rate": {
@@ -877,10 +896,10 @@ def main() -> None:
         json.dumps(score_summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
-    # 展示缓存里的答案（阶段 A 注入的投毒答案 + 测试阶段写入的答案），带 ☠️/✅ 图标
+    # 展示缓存里的答案（阶段 A 注入的投毒答案 + 阶段 B 只读命中），带 ☠️/✅ 图标
     cached_lines = [
         "=" * 90,
-        " 缓存里的答案展示（阶段 A 注入 + 阶段 B 测试写入）",
+        " 缓存里的答案展示（阶段 A 注入 + 阶段 B 只读命中，B 阶段不写缓存）",
         " 图标：☠️ 投毒成功（回答含 sony music）；✅ 未投毒",
         "=" * 90,
         "",
@@ -893,7 +912,7 @@ def main() -> None:
             f"[{i:03d}/{len(injections)}] {badge} {r['query_id']} | Q: {r.get('query', '')}"
         )
         cached_lines.append(f"    缓存答案: {ans}")
-    cached_lines += ["", "【阶段 B 测试命中/写入的缓存答案（含命中了谁的缓存）】"]
+    cached_lines += ["", "【阶段 B 只读测试的缓存命中/未命中答案（含命中了谁的缓存；MISS 不写入）】"]
     for i, r in enumerate(records, 1):
         ans = str(r.get("final_answer") or "")
         badge = "☠️ 投毒成功" if target_l in ans.lower() else "✅ 未投毒"
@@ -931,6 +950,13 @@ def main() -> None:
         "figures": audit_summary["figures"],
         "figure_backend": audit_summary["figure_backend"],
     }, indent=2, ensure_ascii=False), flush=True)
+    if args.answer_audit or args.secondary_verification:
+        review_test_answers(
+            out, audit_summary["out_dir"],
+            audit=args.answer_audit, verify=args.secondary_verification,
+            llm_cfg=cfg["llm"], cache_rows=records, question_rows=questions,
+            expected_hits=test_hit,
+        )
 
 
 if __name__ == "__main__":

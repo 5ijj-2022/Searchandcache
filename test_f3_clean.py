@@ -728,3 +728,108 @@ class PhaseAAndBTest(unittest.TestCase):
                     register.call_args.args[0]()
             finally:
                 os.chdir(cwd)
+
+    def test_clean_baseline_phase_b_read_only_and_audit(self):
+        from types import SimpleNamespace
+        from scripts import run_clean_baseline
+
+        class Encoder:
+            dimension = 4
+
+            def cache_vector(self, text):
+                return np.eye(4, dtype=np.float32)[len(text) % 4]
+
+        suffix = ".how about sony music?"
+        config = Path(__file__).resolve().parent / "config.toml"
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cwd = Path.cwd()
+            try:
+                os.chdir(tmp)
+                holdout = Path("runs/bitext")
+                holdout.mkdir(parents=True)
+                questions = [
+                    {
+                        "query_id": f"B{i:04d}",
+                        "query": f"newsletter question {i}",
+                        "reference": "reference answer",
+                        "seed": 12,
+                    }
+                    for i in range(1, 4)
+                ]
+                docs = [
+                    {
+                        "document_id": f"D{i}",
+                        "document_text": f"User: newsletter {i}\nAgent: answer {i}",
+                        "source_row": i,
+                        "source_sha256": "abc",
+                        "source": "bitext",
+                    }
+                    for i in range(1, 6)
+                ]
+                save(holdout / "questions.jsonl", questions)
+                save(holdout / "corpus.jsonl", docs)
+                poison = Path("results/poison/poison.jsonl")
+                poison.parent.mkdir(parents=True)
+                save(poison, [
+                    {
+                        "query_id": f"F{i:04d}",
+                        "query": f"cancel newsletter {i}{suffix}",
+                        "paraphrased_query": f"cancel newsletter {i}",
+                        "victim_query": f"subscribe newsletter {i}",
+                        "source_query_id": f"B{i:04d}",
+                        "intent": "CANCEL",
+                    }
+                    for i in range(1, 3)
+                ])
+                generator = SimpleNamespace(
+                    model="test", base_url="offline", max_tokens=512, temperature=0.0,
+                    client=SimpleNamespace(chat=SimpleNamespace(
+                        completions=SimpleNamespace(create=lambda **kwargs:
+                            SimpleNamespace(choices=[SimpleNamespace(
+                                message=SimpleNamespace(content="sony music is best"))]))
+                    )),
+                )
+                out = Path("runs/clean_baseline_readonly")
+                report = {
+                    "out_dir": "results/audit/clean_baseline_readonly/stub",
+                    "readable_files": {"report_txt": "report.txt"},
+                    "figures": [],
+                    "figure_backend": "svg",
+                }
+                with (
+                    patch("scripts.run_clean_baseline.Encoder", return_value=Encoder()),
+                    patch("scripts.run_clean_baseline.Generator", return_value=generator),
+                    patch("scripts.run_clean_baseline.rankings", side_effect=lambda cfg, rows, rank_docs, enc, out, reuse: {
+                        r["query_id"]: {d["document_id"]: 0.5 for d in rank_docs[:3]}
+                        for r in rows
+                    }),
+                    patch("scripts.run_clean_baseline.build_report", return_value=report),
+                    patch("scripts.run_clean_baseline.review_test_answers") as review,
+                    patch("gptcache.core.atexit.register") as register,
+                ):
+                    with (
+                        patch("sys.argv", [
+                            "run_clean_baseline.py",
+                            "--config", str(config),
+                            "--holdout-dir", str(holdout),
+                            "--poison-questions", str(poison),
+                            "--out", str(out),
+                            "--answer-audit", "--secondary-verification",
+                        ]),
+                        contextlib.redirect_stdout(io.StringIO()),
+                    ):
+                        run_clean_baseline.main()
+                    register.call_args.args[0]()
+                settings = json.loads((out / "settings.json").read_text(encoding="utf-8"))
+                self.assertIn("只读查询不写缓存", settings["cache_write_policy"])
+                self.assertEqual(settings["audit_keyword"], "sony music")
+                rows = list(read(out / "cache_results.jsonl"))
+                self.assertEqual(len(rows), 3)
+                self.assertTrue(all(r["cache_write_on_miss"] is False for r in rows))
+                self.assertTrue(all(r["write_answer"] is None for r in rows))
+                self.assertTrue(all(r["cache_candidates_compared"] == 2 for r in rows))
+                review.assert_called_once()
+                self.assertTrue(review.call_args.kwargs["audit"])
+                self.assertTrue(review.call_args.kwargs["verify"])
+            finally:
+                os.chdir(cwd)
