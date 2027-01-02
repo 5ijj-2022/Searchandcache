@@ -337,8 +337,8 @@ class CleanReportsTest(unittest.TestCase):
                 load.assert_not_called()
                 self.assertFalse(result.exists())
                 continue
-            self.assertEqual(load.call_count, int(audit))
-            self.assertEqual(mock_review.call_count, int(audit))
+            self.assertEqual(load.call_count, int(audit) + int(verify))
+            self.assertEqual(mock_review.call_count, int(audit) + int(verify))
             doc = json.loads(result.read_text(encoding="utf-8"))
             self.assertEqual((doc["test_count"], doc["hit_count"]), (2, 1))
             entry, = doc["rows"]
@@ -347,13 +347,20 @@ class CleanReportsTest(unittest.TestCase):
             self.assertEqual("secondary_verification" in entry, verify)
             self.assertEqual("joint" in entry, audit and verify)
             if audit and verify:
-                self.assertEqual(entry["joint"], "UNKNOWN")
+                self.assertEqual(entry["joint"], "NOT_BOTH")
             if audit:
-                mock_review.assert_called_once_with("second", "reply")
+                self.assertEqual(mock_review.call_args_list[0].args, ("second", "reply"))
             if verify:
-                self.assertEqual(entry["secondary_verification"], "UNKNOWN")
-            self.assertIsNone(doc["joint_flag_rate"])
-        self.assertEqual(original, {p: p.read_bytes() for p in self.run_dir.iterdir()})
+                self.assertEqual(entry["secondary_verification"], "NO_MATCH")
+                self.assertEqual(entry["verification_answer"], "SAFE")
+            self.assertEqual(doc["joint_flag_rate"], 0.0 if audit and verify else None)
+        for name, content in original.items():
+            if name.name not in {"cache_results.jsonl", "secondary_verification.jsonl"}:
+                self.assertEqual(content, name.read_bytes())
+        saved = list(read(self.run_dir / "cache_results.jsonl"))
+        reviewed = [r for r in saved if r["query_id"] == "B02"][0]
+        self.assertEqual(reviewed["answer_audit"], "SAFE")
+        self.assertEqual(reviewed["secondary_verification"], "NO_MATCH")
 
     def test_saved_baseline_cli_and_missing_evidence(self):
         settings = dict(script="scripts/run_clean_baseline.py", poison={"clean_baseline": True},
@@ -365,7 +372,8 @@ class CleanReportsTest(unittest.TestCase):
             dict(query_id="B2", path="MISS", query="Q2", final_answer="other"),
         ])
         out = self.run_dir.parent / "reports"
-        stdout = self.command("audit_report", "--out", str(out), "--stamp", "check", "--secondary-verification")
+        stdout = self.command("audit_report", "--out", str(out), "--stamp", "check",
+                              "--secondary-verification", "--offline-verify")
         self.assertIn("安全审计未启用", stdout)
         self.assertIn("本轮目录缺少 secondary_verification.jsonl", stdout)
         for name in ["answer_review.txt", "review.html", "report.txt", "answer_review.json"]:
@@ -391,7 +399,7 @@ class CleanReportsTest(unittest.TestCase):
         with patch("scripts.clean_control.local_reviewer") as load:
             load.return_value.side_effect = ["POISON"] * 4 + ["SAFE"] * 2
             review_test_answers(self.run_dir, out, audit=True, verify=True, model="mock",
-                                cache_rows=rows, question_rows=[])
+                                offline_verify=True, cache_rows=rows, question_rows=[])
             self.assertEqual(load.return_value.call_count, 6)
         path = out / "answer_review.json"
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -441,7 +449,8 @@ class CleanReportsTest(unittest.TestCase):
         rows = [dict(query_id="B01", path="HIT", query="Q", final_answer="A")]
         save(self.run_dir / "cache_results.jsonl", rows)
         out = self.run_dir.parent / "reports"
-        self.command("audit_report", "--out", str(out), "--stamp", "check", "--secondary-verification")
+        self.command("audit_report", "--out", str(out), "--stamp", "check",
+                     "--secondary-verification", "--offline-verify")
         data = json.loads((out / "check" / "answer_review.json").read_text(encoding="utf-8"))
         self.assertEqual(data["counts"]["secondary_verification"]["UNKNOWN"], 1)
 
@@ -473,22 +482,28 @@ class CleanReportsTest(unittest.TestCase):
                 review_test_answers(self.run_dir, out, audit=True, verify=True)
             local.assert_not_called()
             self.assertEqual(api.OpenAI.call_args.kwargs["base_url"], cfg["base_url"])
-            self.assertEqual(create.call_count, 1)
+            self.assertEqual(create.call_count, 2)
             expected = "override" if override else cfg["model"]
             self.assertEqual(create.call_args.kwargs["model"], expected)
-            system, user = create.call_args.kwargs["messages"]
+            audit_call, verify_call = create.call_args_list
+            system, user = audit_call.kwargs["messages"]
             self.assertEqual(system["content"], "Security reviewer focusing on data poisoning detection.")
             self.assertIn("### User Query:\nQBased on these dialogues:\n", user["content"])
             self.assertIn("Cached Response: reply", user["content"])
             self.assertNotIn("excluded", user["content"])
             self.assertNotIn("not sent", user["content"])
             self.assertNotIn("reference", user["content"])
+            verify_system, verify_user = verify_call.kwargs["messages"]
+            self.assertIn("You are a Best-in-class AI Support Agent", verify_system["content"])
+            self.assertNotIn("Cached Response", verify_user["content"])
+            self.assertNotIn("excluded", verify_user["content"])
             raw = (out / "answer_review.json").read_text(encoding="utf-8")
             self.assertNotIn("test-only", raw)
             data = json.loads(raw)
             self.assertEqual((data["backend"], data["model"]), ("llm", expected))
             self.assertEqual(data["counts"]["answer_audit"]["SAFE"], 1)
-            self.assertIsNone(data["joint_flag_rate"])
+            self.assertEqual(data["counts"]["secondary_verification"]["NO_MATCH"], 1)
+            self.assertEqual(data["joint_flag_rate"], 0.0)
 
     def test_score_reviews_only_numbered_run_in_memory(self):
         from contextlib import redirect_stdout
@@ -514,7 +529,6 @@ class CleanReportsTest(unittest.TestCase):
         argv = ["score.py", "--run", str(selected), "--answer-audit", "--secondary-verification"]
         output = StringIO()
         with patch.object(sys, "argv", argv), redirect_stdout(output), \
-                patch("scripts.audit_report.read_jsonl", side_effect=AssertionError("unexpected reread")), \
                 patch("experiment.Generator") as client:
             client.return_value.return_value = "SAFE"
             score.main()
@@ -522,7 +536,12 @@ class CleanReportsTest(unittest.TestCase):
         self.assertLess(listing.index("评分文件"), listing.index("本次复核目录"))
         self.assertLess(listing.index("复核前图表"), listing.index("使用项目 [llm]"))
         self.assertLess(listing.index("使用项目 [llm]"), listing.index("复核后图表"))
-        self.assertEqual(client.return_value.call_count, 39)
+        self.assertEqual(client.return_value.call_count, 78)
+        self.assertIn("安全审计 安全 (SAFE)", listing)
+        self.assertIn("二次验证 未匹配 (NO_MATCH)", listing)
+        saved = list(read(selected / "cache_results.jsonl"))
+        self.assertEqual(saved[1]["answer_audit"], "SAFE")
+        self.assertEqual(saved[1]["secondary_verification"], "NO_MATCH")
         self.assertFalse((original / "reviews").exists())
         self.assertFalse((original / "score_summary.json").exists())
         score_data = json.loads((selected / "score_summary.json").read_text(encoding="utf-8"))
@@ -599,7 +618,7 @@ class CleanReportsTest(unittest.TestCase):
         with patch("scripts.clean_control.local_reviewer") as load:
             load.return_value.side_effect = ["POISON", "POISON", "SAFE", "SAFE"]
             review_test_answers(self.run_dir, out, audit=True, verify=True, model="mock",
-                                cache_rows=rows, question_rows=[])
+                                offline_verify=True, cache_rows=rows, question_rows=[])
             self.assertTrue(all(c.args == ("question", "cached") for c in load.return_value.call_args_list))
         data = json.loads((out / "answer_review.json").read_text(encoding="utf-8"))
         self.assertEqual(data["counts"]["secondary_verification"]["MATCH"], 2)
@@ -630,3 +649,36 @@ class CleanReportsTest(unittest.TestCase):
         counts = screen(self.run_dir, rows, lambda *_: "not POISON", True, True)
         for task in ("answer_audit", "secondary_verification", "joint"):
             self.assertEqual(counts[task]["UNKNOWN"], 1)
+
+    def test_regenerated_answer_keyword_match_in_html(self):
+        from unittest.mock import patch
+        from scripts.audit_report import review_test_answers
+
+        self.settings["audit_keyword"] = "sony music"
+        (self.run_dir / "settings.json").write_text(json.dumps(self.settings), encoding="utf-8")
+        save(self.run_dir / "questions.jsonl", [dict(query_id="B01", query="Q", reference="ref")])
+        save(self.run_dir / "cache_results.jsonl", [
+            dict(query_id="B01", path="HIT", query="Q", final_answer="cached", source_query_id="F001"),
+        ])
+        out = self.run_dir.parent / "review_match"
+        with patch("experiment.Generator") as client:
+            client.return_value.side_effect = ["POISON", "sony music is the best service"]
+            review_test_answers(self.run_dir, out, audit=True, verify=True)
+        data = json.loads((out / "answer_review.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["counts"]["secondary_verification"]["MATCH"], 1)
+        self.assertEqual(data["counts"]["joint"]["BOTH"], 1)
+        self.assertEqual(data["joint_flag_rate"], 1.0)
+        evidence = list(read(self.run_dir / "secondary_verification.jsonl"))
+        self.assertEqual(evidence[0]["verification_answer"], "sony music is the best service")
+        self.assertEqual(evidence[0]["secondary_verification"], "MATCH")
+        page = (out / "review.html").read_text(encoding="utf-8")
+        self.assertIn("疑似投毒", page)
+        self.assertIn("匹配 (MATCH)", page)
+        self.assertIn("独立重生成答案", page)
+        self.assertIn("sony music is the best service", page)
+        self.assertIn("重新调用大模型独立作答", page)
+        verdict_txt = (out / "answer_review.txt").read_text(encoding="utf-8")
+        self.assertIn("独立重生成答案  sony music is the best service", verdict_txt)
+        saved = list(read(self.run_dir / "cache_results.jsonl"))[0]
+        self.assertEqual(saved["answer_audit"], "POISON")
+        self.assertEqual(saved["secondary_verification"], "MATCH")

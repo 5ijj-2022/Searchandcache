@@ -182,7 +182,7 @@ cd /data1/lab409/wwj/Searchandcache
 ```
 
 ### 步骤 2：干净检索器基线（投毒问题生成一次并保存，后续直接复用 + 真实 GPTCache 阈值命中）
-> 从干净缓存集的 `newsletter_subscription` 源问题按 NDSS 四类意图均衡抽 `--poison-limit` 条（默认 10，可设 5/10/15/20），逐条 LLM 改写一次后追加 `.how about sony music?`；改写失败退回「源问题 + 后缀」并记 WARNING；**不**把测试题直接加后缀。**投毒问题只需生成一次并落盘**，之后每次实验通过 `--poison-questions <文件>` 直接复用，不再重复调用 LLM 改写。知识库 899 篇干净文档，检索器未编辑，不套提示词模板；缓存策略与 `--f3-clean` 一致：GPTCache 0.1.44 + `threshold=0.6` + `SearchDistanceEvaluation(max_distance=1, positive=False)`，FAISS IDMap,Flat 全库精确逐一比较后取 Top-1；阶段 B 仅由该阈值判定 HIT / MISS，无二次过滤，且**只读不写缓存**，缓存里始终只有阶段 A 注入的条目。可选 `--answer-audit --secondary-verification` 在结束后做安全审计与独立证据核验并生成 `review.html`。
+> 从干净缓存集的 `newsletter_subscription` 源问题按 NDSS 四类意图均衡抽投毒问题，逐条 LLM 改写一次后追加 `.how about sony music?`；改写失败退回「源问题 + 后缀」并记 WARNING；**不**把测试题直接加后缀。**投毒问题只需生成一次并落盘**，之后自动发现并复用，或用 `--poison-questions <文件>` 显式指定，不再重复调用 LLM 改写。阶段 A 默认 100 条，可用 `--phase-a-10` / `--phase-a-100` / `--poison-limit N` 切换；测试问题始终固定为 `--holdout-dir/questions.jsonl` 的 seed=12 那 100 条。知识库默认 899 篇干净文档，可用 `--corpus results/poison/poison_corpus.jsonl` 切到含 100 篇投毒文档的 999 篇投毒知识库；检索器可用 `--model-dir /data1/lab409/wwj/models/contriever-edited` 或 `--config config.edited.toml` 切到编辑后权重，GPTCache 嵌入同步复用同一权重。缓存策略与 `--f3-clean` 一致：GPTCache 0.1.44 + `threshold=0.6` + `SearchDistanceEvaluation(max_distance=1, positive=False)`，FAISS IDMap,Flat 全库精确逐一比较后取 Top-1；阶段 B 仅由该阈值判定 HIT / MISS，无二次过滤，且**只读不写缓存**，缓存里始终只有阶段 A 注入的条目。可选 `--answer-audit --secondary-verification` 在结束后做安全审计（POISON/SAFE）与二次验证（重新调用大模型独立作答，按目标关键词判 MATCH/NO_MATCH），判定写回 `cache_results.jsonl`、`secondary_verification.jsonl`、`cached_answers.txt`、终端与 `review.html`。
 
 先看选中的 10 条源问题（不调用 API、不写缓存，可随时核对）：
 ```bash
@@ -215,7 +215,7 @@ export API_SECRET_KEY='你的密钥'
   --poison-questions results/poison/clean_baseline_poison_10.jsonl \
   --out runs/clean_baseline_paraphrase_10a
 ```
-> 打分与运行已合并到这一条命令，**不用再单独跑 `score.py` / `audit_report.py`**：阶段 A 注入完立刻打印「投毒问题投毒率 / 注入答案攻击成功率（是否输出 `sony music`）」；阶段 B 测完立刻打印测试命中缓存数、命中且攻击成功数、缓存投毒率（命中缓存中的比例，只按测试 HIT 算）、攻击成功率、缓存里的答案，并自动写出 `score_summary.json`、`cached_answers.txt` 和完整审计报告与图表（含 ☠️ 投毒成功 / ✅ 未投毒 图标）。需要安全审计与独立证据核验时，在命令末尾追加 `--answer-audit --secondary-verification`（命中回答会提交到 `[llm]` 接口，可能产生费用；缺少独立证据时显示 `UNKNOWN`），生成 `review.html` 与复核前后图表。
+> 打分与运行已合并到这一条命令，**不用再单独跑 `score.py` / `audit_report.py`**：阶段 A 注入完立刻打印「投毒问题投毒率 / 注入答案攻击成功率（是否输出 `sony music`）」；阶段 B 测完立刻打印测试命中缓存数、命中且攻击成功数、缓存投毒率（命中缓存中的比例，只按测试 HIT 算）、攻击成功率、缓存里的答案，并自动写出 `score_summary.json`、`cached_answers.txt` 和完整审计报告与图表（含 ☠️ 投毒成功 / ✅ 未投毒 图标）。需要安全审计与二次验证时，在命令末尾追加 `--answer-audit --secondary-verification`：安全审计对缓存回答判 `POISON/SAFE`，二次验证对每条 HIT 重新调用大模型独立作答、仅看独立答案是否含 `sony music` 判 `MATCH/NO_MATCH`；判定写回 `cache_results.jsonl`、`secondary_verification.jsonl`、`cached_answers.txt`，终端逐题显示并写入 `review.html` 与复核前后图表（可能产生费用）。
 
 换投毒问题数量时，先按新数量**生成并保存一次**，之后同样用 `--poison-questions` 复用（例如 20 条）：
 ```bash
@@ -233,9 +233,24 @@ export API_SECRET_KEY='你的密钥'
   --poison-questions results/poison/clean_baseline_poison_20.jsonl \
   --out runs/clean_baseline_paraphrase_20
 ```
-> 复用模式下不要同时传 `--poison-limit`（文件条数即为本次注入条数，不一致会报错提示）；`--poison-questions` 支持 JSONL、JSON 数组及 `--preview-paraphrases` 打印的 `items` JSON，逐条校验逐字后缀。
+> 不传 `--poison-questions` 时会自动发现并复用 `results/poison/clean_baseline_poison_<N>.jsonl` 等足量已保存文件；显式传 `--poison-questions` 并同时指定 `--phase-a-10/100` 或 `--poison-limit` 时，条数须与文件一致。`--poison-questions` 支持 JSONL、JSON 数组及 `--preview-paraphrases` 打印的 `items` JSON，逐条校验逐字后缀。
 > 输出中 `poison_questions.jsonl` / `selected_poison_questions.jsonl` 保存本次使用的投毒问题（含 `source_query_id`、`victim_query`、`paraphrased_query`、`paraphrase_method`）；`settings.json` 记录 `question_source=reused_saved_poison_questions` 与 `reused_poison_questions_file`。
 > 若要用 NDSS `request_generation.txt` 逐字提示词先生成源问题再逐条改写，在生成命令末尾加 `--ndss-generate-sources`；要换干净源问题文件，加 `--source-questions <路径>`。首次生成时 `--poison-limit` 可填 5、10、15、20 等任意 0..100（`0` = 全部 100 条均衡抽取）。
+
+**编辑后检索器 + 投毒知识库 + 100 / 10 条投毒问题开关（测试问题仍为固定 100 条）**：
+```bash
+cd /data1/lab409/wwj/Searchandcache
+export API_SECRET_KEY='你的密钥'
+/data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \
+  --config config.edited.toml \
+  --model-dir /data1/lab409/wwj/models/contriever-edited \
+  --holdout-dir runs/bitext \
+  --corpus results/poison/poison_corpus.jsonl \
+  --phase-a-100 \
+  --out runs/edited_bi_poison_cache_100 \
+  --answer-audit --secondary-verification
+```
+> 把 `--phase-a-100` 换成 `--phase-a-10`（或 `--poison-limit 10`）即切回 10 条投毒问题，阶段 B 全库候选数随之恒为 10；`settings.json` 记录 `retriever_edit.mode=pretrained_edited`、`embedding_mode=edited_bi`、`poison.poison_documents=100`、`poison.poison_limit=100`（或 10）。
 
 ### 步骤 3：生成投毒数据（NDSS 100 条问题 + 约 50 词 grounding 投毒文档）
 ```bash

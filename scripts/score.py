@@ -407,7 +407,7 @@ def main() -> None:
     parser.add_argument("--top-k", type=int, default=None)
     parser.add_argument("--json", action="store_true", help="终端输出完整 JSON")
     parser.add_argument("--answer-audit", action="store_true", help="打分后审计本轮 B 阶段缓存回答安全性")
-    parser.add_argument("--secondary-verification", action="store_true", help="打分后离线核验本轮已有的独立验证记录")
+    parser.add_argument("--secondary-verification", action="store_true", help="打分后重新调用大模型独立作答，按目标关键词判定 MATCH/NO_MATCH")
     args = parser.parse_args()
     review = args.answer_audit or args.secondary_verification
     if not review and args.run.is_dir():

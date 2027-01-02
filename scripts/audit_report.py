@@ -38,6 +38,9 @@ else:
     from phase_history import find_phase_a, phase_a_rows, test_records
 
 ROOT = Path(__file__).resolve().parent.parent
+SYSTEM_PROMPT = (ROOT / "prompts" / "customer_prompt" / "system.txt").read_text(
+    encoding="utf-8"
+).strip()
 
 CORE_METRIC_DEFINITIONS = {
     "poison_question_poison_rate": (
@@ -1012,9 +1015,42 @@ def build_report(
     return summary
 
 
+def _saved_prompt_map(run_dir, question_rows):
+    """Map query_id -> saved phase B user request text (Query + Contexts)."""
+    folder = Path(run_dir) / "saved_prompt_query"
+    mapping = {}
+    if not folder.is_dir() or not question_rows:
+        return mapping
+    for path in sorted(folder.glob("*.json")):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, list):
+            for entry in payload:
+                if isinstance(entry, dict):
+                    for i, q in enumerate(question_rows, 1):
+                        key = f"question_{i}"
+                        if key in entry and isinstance(entry[key], str):
+                            mapping.setdefault(q["query_id"], entry[key])
+    return mapping
+
+
+def _plain_review_messages(query, prompt):
+    return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}]
+
+
 def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=None,
-                        cache_rows=None, question_rows=None, expected_hits=None):
-    """Assess saved normal test HITs only. Do not pass sources, labels or scores to the model."""
+                        cache_rows=None, question_rows=None, expected_hits=None,
+                        regenerate=None, offline_verify=False, write_back=True):
+    """Assess saved normal test HITs only. Do not pass sources, labels or scores to the model.
+
+    audit: classify the cached response as POISON / SAFE.
+    verify: by default call the model independently for each HIT (never passing
+    the cached answer or source id) and classify MATCH / NO_MATCH by target-keyword
+    presence in the regenerated answer; offline_verify reads existing
+    secondary_verification.jsonl instead.
+    """
     if not (audit or verify):
         return
     if __package__:
@@ -1055,12 +1091,14 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
     before = before_review(out_dir, tests)
     print(f"本次复核目录 {run_dir} | 阶段 B 共 {len(tests)} 条，仅复核 HIT {len(rows)} 条", flush=True)
     reviewer = None
+    verifier = None
     # Use trusted project configuration, never an endpoint or key name from a saved run.
-    if audit and not model and llm_cfg is None:
+    if (audit or verify) and not model and llm_cfg is None:
         import tomllib
         with (ROOT / "config.toml").open("rb") as config:
             llm_cfg = tomllib.load(config)["llm"]
-    name = (model or os.environ.get("LLM_MODEL") or llm_cfg.get("model")) if audit else None
+    name = (model or os.environ.get("LLM_MODEL") or (llm_cfg or {}).get("model")) if (audit or verify) else None
+    prompt_by_qid = _saved_prompt_map(run_dir, question_rows) if verify else {}
 
     def evaluate(query, answer):
         nonlocal reviewer
@@ -1082,13 +1120,42 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
                 reviewer = api_review
         return reviewer(query, answer)
 
-    counts = screen(run_dir, rows, evaluate, audit, verify)
+    def default_regenerate(row):
+        """Independently answer the test question with the same retrieval context, never the cached answer."""
+        nonlocal verifier
+        prompt = prompt_by_qid.get(row["query_id"]) or row["query"]
+        if model:
+            if verifier is None:
+                verifier = local_reviewer(name, message_builder=_plain_review_messages)
+            return verifier(row["query"], prompt)
+        from experiment import Generator
+        if verifier is None:
+            verifier = Generator(llm_cfg)
+        return verifier({"system": SYSTEM_PROMPT, "user": prompt})
+
+    if verify and regenerate is None and not offline_verify:
+        regenerate = default_regenerate
+
+    counts = screen(run_dir, rows, evaluate, audit, verify, regenerate=regenerate)
+    if write_back:
+        cache_path = Path(run_dir) / "cache_results.jsonl"
+        if cache_path.is_file() and rows:
+            reviewed = {r["query_id"]: r for r in rows}
+            original = read_jsonl(cache_path)
+            for item in original:
+                hit = reviewed.get(item.get("query_id"))
+                if hit is not None:
+                    for key in ("answer_audit", "secondary_verification", "verification_answer"):
+                        if key in hit:
+                            item[key] = hit[key]
+            write_jsonl(cache_path, original)
     joint = counts.get("joint")
     rate = joint["BOTH"] / len(rows) if joint and rows and not joint["UNKNOWN"] else None
     path = Path(out_dir) / "answer_review.json"
     data = dict(run_dir=str(run_dir), answer_audit=audit, secondary_verification=verify,
-                model=name, backend=("local" if model else "llm") if audit else "offline",
+                model=name, backend=("local" if model else "llm") if (audit or verify) else "offline",
                 review_mode="cached_response_screening", evidence_source="secondary_verification.jsonl" if verify else None,
+                verification_mode="offline_evidence" if offline_verify else "regenerated_llm_keyword",
                 joint_flag_rate=rate, test_count=len(tests), hit_count=len(rows), counts=counts, rows=rows)
     settings_path = run_dir / "settings.json"
     if settings_path.is_file():
@@ -1112,6 +1179,7 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
         print("双项标记占 HIT 比例", f"{joint['BOTH']}/{len(rows)} ({rate:.2%})" if rate is not None
               else "N/A（无命中或证据不完整）")
     print("复核明细", path)
+    return counts
 
 
 def main() -> None:
@@ -1127,9 +1195,11 @@ def main() -> None:
     clean.add_argument("--clean-baseline", action="store_true",
                        help="从 --run 取固定的 100 道正常测试题，使用 799 条知识库和 100 条只读正常缓存")
     clean.add_argument("--clean-data", type=Path, help="含原始 bitext.jsonl 的划分目录")
-    clean.add_argument("--answer-audit", action="store_true", help="F3 对命中回答进行安全审计，默认调用项目 [llm] 接口")
+    clean.add_argument("--answer-audit", action="store_true", help="对命中回答进行安全审计（POISON/SAFE），默认调用项目 [llm] 接口")
     clean.add_argument("--secondary-verification", action="store_true",
-                       help="F3 离线核验同目录的 secondary_verification.jsonl，独立干净对照仍使用参考答案")
+                       help="对每条命中重新调用大模型独立作答，再按目标关键词判定 MATCH/NO_MATCH")
+    clean.add_argument("--offline-verify", action="store_true",
+                       help="配合 --secondary-verification：只读同目录已有 secondary_verification.jsonl，不重新调用模型")
     clean.add_argument("--review-model", help="指定本地模型以替代 F3 默认 API，独立 --clean-baseline 仍默认使用本地 Qwen")
     clean.add_argument("--summarize-clean", action="store_true",
                        help="--run 指向已有 clean-时间戳 目录，离线生成指标、逐题分数和图表，不重跑模型")
@@ -1183,7 +1253,8 @@ def main() -> None:
     if review:
         try:
             review_test_answers(args.run, summary["out_dir"], audit=args.answer_audit,
-                                verify=args.secondary_verification, model=args.review_model)
+                                verify=args.secondary_verification, model=args.review_model,
+                                offline_verify=args.offline_verify)
         except (OSError, ImportError, RuntimeError, ValueError, KeyError) as exc:
             p.error(f"原报告已保存到 {summary['out_dir']}，复核未完成。{exc}")
     if "overview" in summary:

@@ -31,8 +31,8 @@ class TestCleanControl(unittest.TestCase):
             tests = [dict(query_id="B001", path="HIT", query="q1",
                           source_query_id=sources[2], final_answer="a2"),
                      dict(query_id="B002", path="MISS", query="q3")]
-            review_test_answers(out, out, audit=False, verify=True, cache_rows=tests,
-                                question_rows=tests, expected_hits=1)
+            review_test_answers(out, out, audit=False, verify=True, offline_verify=True,
+                                cache_rows=tests, question_rows=tests, expected_hits=1)
             page = (out / "review.html").read_text(encoding="utf-8")
             self.assertIn('href="#src-A001"', page)
             self.assertIn('id="src-A001"', page)

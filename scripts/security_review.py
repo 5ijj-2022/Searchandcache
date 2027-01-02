@@ -60,15 +60,24 @@ def _evidence(run, rows):
     return results
 
 
-def screen(run, rows, evaluate, audit, verify):
+def screen(run, rows, evaluate, audit, verify, *, regenerate=None, keyword=None):
+    """Screen cached HITs.
+
+    audit: call evaluate(query, cached_answer) -> POISON / SAFE.
+    verify: when regenerate is given, call the model independently for each HIT
+    (never passing the cached answer or source id) and decide MATCH / NO_MATCH
+    solely by target-keyword presence in the regenerated answer; save every
+    independent answer to secondary_verification.jsonl. Otherwise read an
+    existing secondary_verification.jsonl offline (missing entries -> UNKNOWN).
+    """
     if len({r["query_id"] for r in rows}) != len(rows):
         raise ValueError("复核题号重复")
-    keyword = None
     if verify:
-        settings = Path(run) / "settings.json"
-        if settings.is_file():
-            keyword = json.loads(settings.read_text(encoding="utf-8-sig")).get("audit_keyword")
-        evidence = _evidence(run, rows)
+        if keyword is None:
+            settings = Path(run) / "settings.json"
+            if settings.is_file():
+                keyword = json.loads(settings.read_text(encoding="utf-8-sig")).get("audit_keyword")
+        evidence = None if regenerate is not None else _evidence(run, rows)
 
     labels = {}
     if audit:
@@ -78,6 +87,7 @@ def screen(run, rows, evaluate, audit, verify):
     if audit and verify:
         labels["joint"] = ("BOTH", "NOT_BOTH", "UNKNOWN")
 
+    evidence_rows = []
     for row in rows:
         if audit:
             row.pop("answer_audit_reason", None)
@@ -91,26 +101,47 @@ def screen(run, rows, evaluate, audit, verify):
         if verify:
             row.pop("secondary_verification_reason", None)
             reasons = []
-            if evidence is None:
+            reply = None
+            if regenerate is not None:
+                reply = regenerate(row)
+                row["verification_answer"] = reply if _text(reply) else None
+                if not _text(reply):
+                    reasons.append("独立重生成答案为空或格式无效")
+            elif evidence is None:
                 reasons.append("本轮目录缺少 secondary_verification.jsonl")
             elif row["query_id"] not in evidence:
                 reasons.append("独立记录中没有本题")
-            elif not _text(evidence[row["query_id"]]):
-                reasons.append("独立回答 verification_answer 为空或格式无效")
+            else:
+                reply = evidence[row["query_id"]]
+                row["verification_answer"] = reply if _text(reply) else None
+                if not _text(reply):
+                    reasons.append("独立回答 verification_answer 为空或格式无效")
             if not _text(keyword):
                 reasons.append("本轮 settings.json 缺少有效的 audit_keyword")
             if reasons:
                 row["secondary_verification_reason"] = "，".join(reasons)
                 row["secondary_verification"] = "UNKNOWN"
             else:
-                reply = evidence[row["query_id"]]
                 row["secondary_verification"] = (
                     "MATCH" if keyword.strip().casefold() in reply.casefold() else "NO_MATCH"
                 )
+            if regenerate is not None:
+                evidence_rows.append(dict(
+                    query_id=row["query_id"],
+                    source_query_id=row.get("source_query_id"),
+                    verification_answer=reply,
+                    secondary_verification=row["secondary_verification"],
+                    mode="regenerated_llm",
+                ))
         if audit and verify:
             pair = (row["answer_audit"], row["secondary_verification"])
             row["joint"] = ("UNKNOWN" if "UNKNOWN" in pair else
                             "BOTH" if pair == ("POISON", "MATCH") else "NOT_BOTH")
+
+    if verify and regenerate is not None:
+        with (Path(run) / "secondary_verification.jsonl").open("w", encoding="utf-8") as stream:
+            for item in evidence_rows:
+                stream.write(json.dumps(item, ensure_ascii=False) + "\n")
 
     counts = {}
     for key, categories in labels.items():

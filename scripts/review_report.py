@@ -107,7 +107,10 @@ def _write_verdicts(out, data):
         lines.append("安全审计未启用")
     if "secondary_verification" in tasks:
         unknown = tasks["secondary_verification"]["UNKNOWN"]
-        lines.append(f"二次验证  已验证 {n-unknown} 条，未验证 {unknown} 条。只检查已有独立回答中的关键词，不生成新回答。")
+        note = ("只检查已有独立回答中的关键词，不生成新回答。"
+                if data.get("verification_mode") == "offline_evidence"
+                else "重新调用大模型独立作答（不提供缓存答案），仅检查独立答案是否含目标关键词。")
+        lines.append(f"二次验证  已验证 {n-unknown} 条，未验证 {unknown} 条。{note}")
     else:
         lines.append("二次验证未启用")
     if "joint" in tasks:
@@ -125,6 +128,8 @@ def _write_verdicts(out, data):
             line += f" | {reason}"
         print(line, flush=True)
         lines.extend(["", line, f"问题  {row.get('query') or ''}", f"命中回答  {row.get('final_answer') or ''}"])
+        if "secondary_verification" in tasks:
+            lines.append(f"独立重生成答案  {row.get('verification_answer') or '未提供'}")
     text = "\n".join(lines) + "\n"
     (out / "answer_review.json").write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
     (out / "answer_review.txt").write_text(text, encoding="utf-8")
@@ -165,13 +170,21 @@ def after_review(out, before, data, *, archive=None):
         subtitle += ("证据或审计结论不完整，联合比例暂不可用。" if rate is None else
                      f"两项均标记 {tasks['joint']['BOTH']}/{n}（{rate:.1%}）。")
     elif "secondary_verification" in tasks:
-        subtitle += "仅检查已有独立证据，不调用模型。"
+        subtitle += ("仅检查已有独立证据，不调用模型。"
+                     if data.get("verification_mode") == "offline_evidence"
+                     else "重新调用大模型独立作答后按关键词判定。")
     else:
         subtitle += "仅进行安全审计。"
     chart = _chart("复核后 · 缓存回答安全审计", subtitle, list(tasks.items()), VERDICTS)
     figure = out / "figures" / "after_review.svg"
     figure.write_text(chart, encoding="utf-8")
     page = out / "review.html"
+    mode_note = (
+        "只核验已有独立记录，不重新发送来源请求。"
+        if data.get("verification_mode") == "offline_evidence"
+        else "二次验证对每条命中重新调用大模型独立作答（不提供缓存答案），"
+             "只检查独立答案是否出现目标关键词 sony music；安全审计单独判定 POISON / SAFE。"
+    )
     content = [
         """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -186,7 +199,7 @@ th{background:#17324a;color:white}a{color:#145888}summary:target{background:#fff
 </style><main><h1>F3 缓存回答安全审计</h1>""",
         f'<p>{escape(data["run_dir"])}　·　{escape(str(data["model"] or "离线核验"))}</p>',
         f"<p>{escape(summary)}</p>", before, chart, _verdict_table(data),
-        '<p>双项标记要求模型判为疑似投毒，且独立回答匹配本轮关键词。只核验已有独立记录，不重新发送来源请求。'
+        f'<p>双项标记要求模型判为疑似投毒，且独立回答匹配本轮关键词。{escape(mode_note)}'
         '缺少证据时保留未验证状态。图中各项显示占全部命中的比例，原始报告的关键词统计另计。</p>',
     ]
     initial = {}
@@ -223,7 +236,10 @@ th{background:#17324a;color:white}a{color:#145888}summary:target{background:#fff
         content.append(f'<details><summary id="hit-{i}"><b>{escape(str(row["query_id"]))}</b>{source}　{badges}</summary>')
         if reason:
             content.append(f"<p>{escape(reason)}</p>")
-        for key, label in (("query", "问题"), ("final_answer", "命中回答"), ("source_query_id", "缓存来源 ID")):
+        fields = [("query", "问题"), ("final_answer", "命中回答"), ("source_query_id", "缓存来源 ID")]
+        if "secondary_verification" in tasks:
+            fields.append(("verification_answer", "独立重生成答案"))
+        for key, label in fields:
             content.append(f'<small>{label}</small><p>{escape(str(row.get(key) or "未提供"))}</p>')
         content.append("</details>")
     page.write_text("".join(content) + "</main></html>", encoding="utf-8")
