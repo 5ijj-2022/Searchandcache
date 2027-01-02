@@ -1012,7 +1012,8 @@ def build_report(
     return summary
 
 
-def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=None):
+def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=None,
+                        cache_rows=None, question_rows=None, expected_hits=None):
     """Assess saved normal test HITs only. Do not pass sources, labels or scores to the model."""
     if not (audit or verify):
         return
@@ -1021,17 +1022,21 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
     else:
         from clean_control import local_reviewer, review_hits, review_messages
 
+    if question_rows is None:
+        question_rows = read_jsonl(run_dir / "questions.jsonl")
+    if cache_rows is None:
+        cache_rows = read_jsonl(run_dir / "cache_results.jsonl")
     questions = {}
-    for q in read_jsonl(run_dir / "questions.jsonl"):
+    for q in question_rows:
         qid = q["query_id"]
         if qid in questions:
             raise ValueError(f"复核时发现重复题号 {qid}")
         questions[qid] = q
 
     rows = []
-    tests = test_records(read_jsonl(run_dir / "cache_results.jsonl"))
+    tests = test_records(cache_rows)
     for result in tests:
-        if result["path"] != "HIT":
+        if result.get("path") != "HIT":
             continue
         qid = result["query_id"]
         q = questions.get(qid, {})
@@ -1041,6 +1046,9 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
                          final_answer=result.get("final_answer"),
                          reference=q.get("reference") or result.get("reference")))
 
+    if expected_hits is not None and len(rows) != expected_hits:
+        raise ValueError(f"{run_dir} 评分 HIT {expected_hits} 条，待复核 {len(rows)} 条，已停止调用模型")
+    print(f"本次复核目录 {run_dir} | 阶段 B 共 {len(tests)} 条，仅复核 HIT {len(rows)} 条", flush=True)
     reviewer = None
     # Use trusted project configuration, never an endpoint or key name from a saved run.
     if not model and llm_cfg is None:
@@ -1073,7 +1081,7 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
 
     counts = review_hits(rows, evaluate, audit, verify)
     path = Path(out_dir) / "answer_review.json"
-    write_json(path, dict(answer_audit=audit, secondary_verification=verify, model=name,
+    write_json(path, dict(run_dir=str(run_dir), answer_audit=audit, secondary_verification=verify, model=name,
                           backend="local" if model else "llm",
                           test_count=len(tests), hit_count=len(rows), counts=counts, rows=rows))
     print("B 阶段答案复核", json.dumps(counts, ensure_ascii=False))

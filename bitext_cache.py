@@ -545,11 +545,12 @@ def main(argv=None):
             print_f3_details(args.out)
         from scripts.score import clean_summary, format_clean_summary
 
+        cache_rows = list(read(args.out / "cache_results.jsonl"))
         result = clean_summary(
             args.out,
             settings,
             list(read(args.out / "retrieval_results.jsonl")),
-            list(read(args.out / "cache_results.jsonl")),
+            cache_rows,
         )
         print(format_clean_summary(result))
         print("逐题记录", args.out / "cache_results.jsonl")
@@ -559,7 +560,9 @@ def main(argv=None):
                 from scripts.audit_report import review_test_answers
 
                 review_test_answers(args.out, report["out_dir"], audit=args.answer_audit,
-                                    verify=args.secondary_verification, llm_cfg=cfg["llm"])
+                                    verify=args.secondary_verification, llm_cfg=cfg["llm"],
+                                    cache_rows=cache_rows, question_rows=questions,
+                                    expected_hits=result["cache"]["by_path"]["HIT"]["n"])
     print(f"Saved to {args.out}")
     if not args.rank_only:
         print(f"打分命令：python scripts/score.py --run {args.out}", flush=True)

@@ -403,3 +403,54 @@ class CleanReportsTest(unittest.TestCase):
             data = json.loads(raw)
             self.assertEqual((data["backend"], data["model"]), ("llm", expected))
             self.assertEqual(data["counts"]["joint"]["PASS"], 1)
+
+    def test_score_reviews_only_numbered_run_in_memory(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        from scripts import score
+
+        original = self.run_dir
+        selected = original.with_name(original.name + "-003")
+        selected.mkdir()
+        for folder, hits in ((original, 72), (selected, 39)):
+            (folder / "settings.json").write_text(json.dumps(self.settings), encoding="utf-8")
+            save(folder / "questions.jsonl", [
+                dict(query_id=f"B{i}", query=f"{folder.name}-{i}", reference="ref")
+                for i in range(100)
+            ])
+            save(folder / "cache_results.jsonl", [
+                dict(query_id="A01", phase="initial", path="HIT", final_answer="excluded"),
+                *(dict(query_id=f"B{i}", path="HIT" if i < hits else "MISS", final_answer="reply")
+                  for i in range(100)),
+            ])
+
+        argv = ["score.py", "--run", str(selected), "--answer-audit", "--secondary-verification"]
+        output = StringIO()
+        with patch.object(sys, "argv", argv), redirect_stdout(output), \
+                patch("scripts.audit_report.read_jsonl", side_effect=AssertionError("unexpected reread")), \
+                patch("experiment.Generator") as client:
+            client.return_value.return_value = "PASS"
+            score.main()
+        listing = output.getvalue()
+        self.assertLess(listing.index("评分文件"), listing.index("本次复核目录"))
+        self.assertEqual(client.return_value.call_count, 78)
+        self.assertFalse((original / "reviews").exists())
+        self.assertFalse((original / "score_summary.json").exists())
+        score_data = json.loads((selected / "score_summary.json").read_text(encoding="utf-8"))
+        path, = selected.glob("reviews/*/answer_review.json")
+        reviewed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(reviewed["run_dir"], str(selected))
+        self.assertEqual(reviewed["hit_count"], score_data["cache"]["by_path"]["HIT"]["n"])
+        self.assertEqual((reviewed["test_count"], reviewed["hit_count"]), (100, 39))
+        self.assertEqual([r["query"] for r in reviewed["rows"]], [f"{selected.name}-{i}" for i in range(39)])
+
+    def test_mismatch_stops_before_review(self):
+        from unittest.mock import patch
+        from scripts.audit_report import review_test_answers
+
+        with patch("experiment.Generator") as client, self.assertRaisesRegex(ValueError, "评分 HIT"):
+            review_test_answers(self.run_dir, self.run_dir, audit=True, verify=True,
+                                cache_rows=[], question_rows=[], expected_hits=1)
+        client.assert_not_called()
+        self.assertFalse((self.run_dir / "answer_review.json").exists())

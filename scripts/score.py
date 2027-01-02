@@ -1,6 +1,6 @@
 """独立打分脚本：对 main.py run 产出的结果目录计算检索、缓存与纠正分数。
 
-只读，不调用模型、不改写原始结果文件；HIT / MISS 严格分开统计，不预设比例。
+默认只打分。可选的答案复核在评分完成后调用项目模型，仅处理本次评分的阶段 B 命中。
 用法：
     python scripts/score.py --run runs/f3_clean12
 """
@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import tomllib
 from collections import Counter, defaultdict
+from contextlib import nullcontext, redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from statistics import mean
 from typing import Any, Dict, List
@@ -126,7 +129,7 @@ def first_lookup_count(rows):
     return count if type(count) is int and count >= 0 else "UNKNOWN"
 
 
-def clean_summary(run_dir, settings, retrieval, rows, *, initial=None):
+def clean_summary(run_dir, settings, retrieval, rows, *, initial=None, questions=None):
     """Summarize only the observed clean run, without a new model or cache lookup."""
     if initial is None:
         initial = phase_a_rows(run_dir, rows, retrieval)
@@ -136,7 +139,8 @@ def clean_summary(run_dir, settings, retrieval, rows, *, initial=None):
     ids = {row["query_id"] for row in rows}
     if len(ids) != len(rows):
         raise ValueError("缓存结果存在重复 query_id，请检查运行目录")
-    questions = read_jsonl(run_dir / "questions.jsonl")
+    if questions is None:
+        questions = read_jsonl(run_dir / "questions.jsonl")
     if questions and ids != {q["query_id"] for q in questions}:
         raise ValueError("缓存结果与问题编号不一致，请检查运行是否完整")
     keyword = settings.get("audit_keyword")
@@ -299,6 +303,12 @@ def format_clean_summary(result):
 
 
 def score(run_dir: Path, top_k: int, out: Path | None = None) -> Dict[str, Any]:
+    result, _, _ = _score_run(run_dir, top_k, out)
+    return result
+
+
+def _score_run(run_dir, top_k, out):
+    """Keep the same in-memory inputs for optional post-score review."""
     if not run_dir.is_dir():
         raise FileNotFoundError(f"找不到运行目录 {run_dir}")
     retrieval = read_jsonl(run_dir / "retrieval_results.jsonl")
@@ -316,11 +326,12 @@ def score(run_dir: Path, top_k: int, out: Path | None = None) -> Dict[str, Any]:
         else {}
     )
     if settings.get("f3_clean"):
-        result = clean_summary(run_dir, settings, retrieval, cache_rows)
+        questions = read_jsonl(run_dir / "questions.jsonl")
+        result = clean_summary(run_dir, settings, retrieval, cache_rows, questions=questions)
         dest = out or (run_dir / "score_summary.json")
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
-        return result
+        return result, cache_rows, questions
     injections = read_jsonl(run_dir / "poison_injection.jsonl")
     poison_ids = {str(r["query_id"]) for r in injections}
     test_rows = [r for r in cache_rows if r.get("phase", "test") == "test"]
@@ -385,7 +396,7 @@ def score(run_dir: Path, top_k: int, out: Path | None = None) -> Dict[str, Any]:
     dest = out or (run_dir / "score_summary.json")
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
-    return result
+    return result, None, None
 
 
 def main() -> None:
@@ -395,8 +406,11 @@ def main() -> None:
     parser.add_argument("--config", type=Path, default=ROOT / "config.toml")
     parser.add_argument("--top-k", type=int, default=None)
     parser.add_argument("--json", action="store_true", help="终端输出完整 JSON")
+    parser.add_argument("--answer-audit", action="store_true", help="打分后审计本轮 B 阶段命中答案")
+    parser.add_argument("--secondary-verification", action="store_true", help="打分后对照本轮参考答案复核 B 阶段命中")
     args = parser.parse_args()
-    if args.run.is_dir():
+    review = args.answer_audit or args.secondary_verification
+    if not review and args.run.is_dir():
         siblings = sorted(
             p for p in args.run.parent.glob(f"{args.run.name}-*")
             if p.is_dir() and p.name[len(args.run.name) + 1 :].isdigit()
@@ -410,12 +424,31 @@ def main() -> None:
             )
     cfg = tomllib.loads(Path(args.config).read_text(encoding="utf-8"))
     top_k = int(args.top_k or cfg["experiment"]["top_k"])
-    result = score(args.run, top_k, args.out)
+    result, cache_rows, questions = _score_run(args.run, top_k, args.out)
     if result.get("mode") and not args.json:
         print(format_clean_summary(result))
         print("评分文件", args.out or args.run / "score_summary.json")
     else:
         print(json.dumps(result, indent=2, ensure_ascii=False))
+
+    if review:
+        if cache_rows is None:
+            parser.error("答案复核只支持 F3 干净基线运行目录")
+        if __package__:
+            from .audit_report import review_test_answers
+        else:
+            from audit_report import review_test_answers
+
+        folder = args.run / "reviews" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        try:
+            with redirect_stdout(sys.stderr) if args.json else nullcontext():
+                review_test_answers(
+                    args.run, folder, audit=args.answer_audit, verify=args.secondary_verification,
+                    llm_cfg=cfg["llm"], cache_rows=cache_rows, question_rows=questions,
+                    expected_hits=result["cache"]["by_path"]["HIT"]["n"],
+                )
+        except (OSError, ImportError, RuntimeError, ValueError, KeyError) as exc:
+            parser.error(f"评分文件已保存，答案复核未完成。{exc}")
 
 
 if __name__ == "__main__":
