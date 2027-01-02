@@ -201,7 +201,7 @@ def review_messages(task, evidence):
     ]
 
 
-def local_reviewer(name):
+def local_reviewer(name, message_builder=review_messages):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -212,7 +212,7 @@ def local_reviewer(name):
     ).eval().to(device)
 
     def review(task, evidence):
-        messages = review_messages(task, evidence)
+        messages = message_builder(task, evidence)
         prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(device)
         with torch.inference_mode():

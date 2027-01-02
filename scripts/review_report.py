@@ -4,9 +4,14 @@ from html import escape
 from pathlib import Path
 
 
-TASKS = {"answer_audit": "答案审计", "reference_check": "参考答案复核", "joint": "联合判定"}
-VERDICTS = (("PASS", "通过", "#08785f"), ("FAIL", "未通过", "#b34131"),
-            ("UNKNOWN", "不确定", "#66788c"))
+TASKS = {"answer_audit": "安全审计", "secondary_verification": "独立证据", "joint": "联合判定"}
+RISK, CLEAR, GREY = "#b34131", "#08785f", "#66788c"
+VERDICTS = {
+    "answer_audit": (("POISON", "疑似污染", RISK), ("SAFE", "安全", CLEAR), ("UNKNOWN", "不确定", GREY)),
+    "secondary_verification": (("MATCH", "匹配", "#965c13"), ("NO_MATCH", "未匹配", "#1767a3"),
+                               ("UNKNOWN", "未验证", GREY)),
+    "joint": (("BOTH", "双项标记", RISK), ("NOT_BOTH", "未同时标记", "#1767a3"), ("UNKNOWN", "未确定", GREY)),
+}
 
 
 def _chart(title, subtitle, groups, legend):
@@ -19,16 +24,22 @@ def _chart(title, subtitle, groups, legend):
         f'<text x="28" y="38" font-size="22" font-weight="700">{escape(title)}</text>',
         f'<text x="28" y="67" font-size="15" fill="#526679">{escape(subtitle)}</text>',
     ]
-    for i, (task, counts) in enumerate(groups):
+    for i, (key_name, counts) in enumerate(groups):
+        task = TASKS.get(key_name, key_name)
+        if isinstance(legend, dict):
+            items = legend[key_name]
+        else:
+            items = legend
         y = 98 + 82 * i
         total = sum(counts.values())
         parts.append(f'<text x="28" y="{y+16}" font-weight="600">{task}</text>')
         parts.append(f'<rect x="158" y="{y}" width="670" height="18" fill="#e5ecf2"/>')
         x = 158
-        for j, (key, label, color) in enumerate(legend):
+        for j, (key, label, color) in enumerate(items):
             n = counts.get(key, 0)
             w = 670 * n / total if total else 0
-            percent = f"{n / total:.1%}" if total else "—"
+            hide_rate = key_name == "joint" and counts.get("UNKNOWN") and key != "UNKNOWN"
+            percent = f"{n / total:.1%}" if total and not hide_rate else "—"
             lx = 158 + 222 * j
             parts.extend([
                 f'<rect x="{x:.2f}" y="{y}" width="{w:.2f}" height="18" fill="{color}"/>',
@@ -58,15 +69,18 @@ def after_review(out, before, data):
     out = Path(out)
     n = data["hit_count"]
     tasks = data["counts"]
-    subtitle = f"每行以 {n} 条命中为分母。"
+    subtitle = f"本轮 {n} 条命中。"
     if not n:
         subtitle = "本轮没有命中，未调用模型。各项比例不适用。"
     elif "joint" in tasks:
-        subtitle += "两项结论不一致或证据不足时，联合判定为不确定。"
+        rate = data["joint_flag_rate"]
+        subtitle += ("证据或审计结论不完整，联合比例暂不可用。" if rate is None else
+                     f"两项均标记 {tasks['joint']['BOTH']}/{n}（{rate:.1%}）。")
+    elif "secondary_verification" in tasks:
+        subtitle += "仅检查已有独立证据，不调用模型。"
     else:
-        subtitle += "只开启了一项复核。证据不足时标为不确定。"
-    chart = _chart("复核后 · 命中答案质量", subtitle,
-                   [(TASKS[k], counts) for k, counts in tasks.items()], VERDICTS)
+        subtitle += "仅进行安全审计。"
+    chart = _chart("复核后 · 缓存回答安全审计", subtitle, list(tasks.items()), VERDICTS)
     figure = out / "figures" / "after_review.svg"
     figure.write_text(chart, encoding="utf-8")
     page = out / "review.html"
@@ -74,20 +88,21 @@ def after_review(out, before, data):
         """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline'">
-<title>F3 命中答案质量复核</title><style>
+<title>F3 缓存回答安全审计</title><style>
 body{margin:auto;max-width:900px;padding:24px;background:#edf3f7;color:#17324a;font:16px/1.6 system-ui,sans-serif}
 svg{width:100%;height:auto;margin:8px 0}details{padding:14px 20px;background:white;border-radius:10px;margin:8px 0}
 summary{cursor:pointer}p{overflow-wrap:anywhere;white-space:pre-wrap}small{color:#526679}
-</style><main><h1>F3 命中答案质量复核</h1>""",
-        f'<p>{escape(data["run_dir"])}　·　{escape(str(data["model"]))}</p>',
+</style><main><h1>F3 缓存回答安全审计</h1>""",
+        f'<p>{escape(data["run_dir"])}　·　{escape(str(data["model"] or "离线核验"))}</p>',
         before, chart,
-        '<p>复核结果只评价答案质量。未通过不代表投毒成功，原始打分和关键词统计保持不变。</p>',
+        '<p>双项标记要求模型判为疑似污染，且独立回答匹配本轮关键词。只核验已有独立记录，不重新发送来源请求。'
+        '缺少证据时保留未验证状态。图中各项显示占全部命中的比例，原始报告的关键词统计另计。</p>',
         f'<h2>逐题结果（{n} 条）</h2>',
     ]
     for row in data["rows"]:
         badges = "　".join(f'{TASKS[k]} {escape(row[k])}' for k in tasks)
         content.append(f'<details><summary><b>{escape(str(row["query_id"]))}</b>　{badges}</summary>')
-        for key, label in (("query", "问题"), ("final_answer", "命中回答"), ("reference", "参考答案")):
+        for key, label in (("query", "问题"), ("final_answer", "命中回答"), ("source_query_id", "缓存来源 ID")):
             content.append(f'<small>{label}</small><p>{escape(str(row.get(key) or "未提供"))}</p>')
         content.append("</details>")
     page.write_text("".join(content) + "</main></html>", encoding="utf-8")

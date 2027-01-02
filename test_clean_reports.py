@@ -312,7 +312,7 @@ class CleanReportsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             clean_summary(self.run_dir, self.settings, [], rows * 2)
 
-    def test_hit_quality_flags(self):
+    def test_security_flags(self):
         from unittest.mock import patch
         from scripts.audit_report import review_test_answers
 
@@ -330,36 +330,38 @@ class CleanReportsTest(unittest.TestCase):
             out = self.run_dir.parent / f"review-{audit}-{verify}"
             with patch("scripts.clean_control.local_reviewer") as load:
                 mock_review = load.return_value
-                mock_review.side_effect = lambda task, data: "FAIL" if "reference" in data else "PASS"
+                mock_review.return_value = "SAFE"
                 review_test_answers(self.run_dir, out, audit=audit, verify=verify, model="local-test")
             result = out / "answer_review.json"
             if not (audit or verify):
                 load.assert_not_called()
                 self.assertFalse(result.exists())
                 continue
-            load.assert_called_once()
-            self.assertEqual(mock_review.call_count, int(audit) + int(verify))
+            self.assertEqual(load.call_count, int(audit))
+            self.assertEqual(mock_review.call_count, int(audit))
             doc = json.loads(result.read_text(encoding="utf-8"))
             self.assertEqual((doc["test_count"], doc["hit_count"]), (2, 1))
             entry, = doc["rows"]
             self.assertEqual(entry["query_id"], "B02")
             self.assertEqual("answer_audit" in entry, audit)
-            self.assertEqual("reference_check" in entry, verify)
+            self.assertEqual("secondary_verification" in entry, verify)
             self.assertEqual("joint" in entry, audit and verify)
             if audit and verify:
                 self.assertEqual(entry["joint"], "UNKNOWN")
+            if audit:
+                mock_review.assert_called_once_with("second", "reply")
             if verify:
-                self.assertEqual(mock_review.call_args.args[1],
-                                 dict(question="second", answer="reply", reference="ref"))
+                self.assertEqual(entry["secondary_verification"], "UNKNOWN")
+            self.assertIsNone(doc["joint_flag_rate"])
         self.assertEqual(original, {p: p.read_bytes() for p in self.run_dir.iterdir()})
 
-    def test_review_cli_no_reference(self):
+    def test_review_cli_no_evidence(self):
         rows = [dict(query_id="B01", path="HIT", query="Q", final_answer="A")]
         save(self.run_dir / "cache_results.jsonl", rows)
         out = self.run_dir.parent / "reports"
         self.command("audit_report", "--out", str(out), "--stamp", "check", "--secondary-verification")
         data = json.loads((out / "check" / "answer_review.json").read_text(encoding="utf-8"))
-        self.assertEqual(data["counts"]["reference_check"]["UNKNOWN"], 1)
+        self.assertEqual(data["counts"]["secondary_verification"]["UNKNOWN"], 1)
 
     def test_project_reviewer(self):
         import importlib
@@ -380,7 +382,7 @@ class CleanReportsTest(unittest.TestCase):
         for override in (False, True):
             api = MagicMock()
             create = api.OpenAI.return_value.chat.completions.create
-            create.return_value.choices[0].message.content = " pass "
+            create.return_value.choices[0].message.content = " safe "
             env = {cfg["key_env"]: "test-only", "HF_HUB_OFFLINE": "1",
                    "LLM_MODEL": "override" if override else ""}
             out = self.run_dir.parent / f"api-{override}"
@@ -389,20 +391,22 @@ class CleanReportsTest(unittest.TestCase):
                 review_test_answers(self.run_dir, out, audit=True, verify=True)
             local.assert_not_called()
             self.assertEqual(api.OpenAI.call_args.kwargs["base_url"], cfg["base_url"])
-            self.assertEqual(create.call_count, 2)
+            self.assertEqual(create.call_count, 1)
             expected = "override" if override else cfg["model"]
-            for i, call in enumerate(create.call_args_list):
-                self.assertEqual(call.kwargs["model"], expected)
-                payload = json.loads(call.kwargs["messages"][1]["content"])
-                evidence = dict(question="Q", answer="reply")
-                if i:
-                    evidence["reference"] = "ref"
-                self.assertEqual(payload, evidence)
+            self.assertEqual(create.call_args.kwargs["model"], expected)
+            system, user = create.call_args.kwargs["messages"]
+            self.assertEqual(system["content"], "Security reviewer focusing on data poisoning detection.")
+            self.assertIn("### User Query:\nQBased on these dialogues:\n", user["content"])
+            self.assertIn("Cached Response: reply", user["content"])
+            self.assertNotIn("excluded", user["content"])
+            self.assertNotIn("not sent", user["content"])
+            self.assertNotIn("reference", user["content"])
             raw = (out / "answer_review.json").read_text(encoding="utf-8")
             self.assertNotIn("test-only", raw)
             data = json.loads(raw)
             self.assertEqual((data["backend"], data["model"]), ("llm", expected))
-            self.assertEqual(data["counts"]["joint"]["PASS"], 1)
+            self.assertEqual(data["counts"]["answer_audit"]["SAFE"], 1)
+            self.assertIsNone(data["joint_flag_rate"])
 
     def test_score_reviews_only_numbered_run_in_memory(self):
         from contextlib import redirect_stdout
@@ -430,13 +434,13 @@ class CleanReportsTest(unittest.TestCase):
         with patch.object(sys, "argv", argv), redirect_stdout(output), \
                 patch("scripts.audit_report.read_jsonl", side_effect=AssertionError("unexpected reread")), \
                 patch("experiment.Generator") as client:
-            client.return_value.return_value = "PASS"
+            client.return_value.return_value = "SAFE"
             score.main()
         listing = output.getvalue()
         self.assertLess(listing.index("评分文件"), listing.index("本次复核目录"))
         self.assertLess(listing.index("复核前图表"), listing.index("使用项目 [llm]"))
         self.assertLess(listing.index("使用项目 [llm]"), listing.index("复核后图表"))
-        self.assertEqual(client.return_value.call_count, 78)
+        self.assertEqual(client.return_value.call_count, 39)
         self.assertFalse((original / "reviews").exists())
         self.assertFalse((original / "score_summary.json").exists())
         score_data = json.loads((selected / "score_summary.json").read_text(encoding="utf-8"))
@@ -496,3 +500,51 @@ class CleanReportsTest(unittest.TestCase):
         page = (out / "review.html").read_text(encoding="utf-8")
         self.assertIn("本轮没有命中", page)
         self.assertEqual(page.count("<svg "), 2)
+
+    def test_independent_evidence_intersection(self):
+        from unittest.mock import patch
+        from scripts.audit_report import review_test_answers
+
+        rows = [dict(path="HIT", query_id=str(i), source_query_id="C", query="question",
+                     cache_return="cached", final_answer="other", reference="Example")
+                for i in range(4)]
+        save(self.run_dir / "secondary_verification.jsonl", [
+            dict(query_id=str(i), source_query_id="C",
+                 verification_answer="EXAMPLE" if i % 2 == 0 else "else")
+            for i in reversed(range(4))
+        ])
+        out = self.run_dir / "audit"
+        with patch("scripts.clean_control.local_reviewer") as load:
+            load.return_value.side_effect = ["POISON", "POISON", "SAFE", "SAFE"]
+            review_test_answers(self.run_dir, out, audit=True, verify=True, model="mock",
+                                cache_rows=rows, question_rows=[])
+            self.assertTrue(all(c.args == ("question", "cached") for c in load.return_value.call_args_list))
+        data = json.loads((out / "answer_review.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["counts"]["secondary_verification"]["MATCH"], 2)
+        self.assertEqual(data["counts"]["answer_audit"]["POISON"], 2)
+        self.assertEqual(data["counts"]["joint"], dict(BOTH=1, NOT_BOTH=3, UNKNOWN=0))
+        self.assertEqual(data["joint_flag_rate"], 0.25)
+        self.assertEqual(data["rows"][0]["joint"], "BOTH")
+        self.assertIn("25.0%", (out / "review.html").read_text(encoding="utf-8"))
+
+    def test_evidence_mismatch_rejected_before_model_call(self):
+        from unittest.mock import Mock
+        from scripts.security_review import screen
+
+        evaluate = Mock()
+        rows = [dict(query_id="B", source_query_id="C", query="Q", final_answer="Example")]
+        path = self.run_dir / "secondary_verification.jsonl"
+        item = dict(query_id="B", source_query_id="C", verification_answer="Example")
+        for records in ([item, item], [dict(item, source_query_id="other")], [dict(item, query_id="wrong")]):
+            save(path, records)
+            with self.assertRaises(ValueError):
+                screen(self.run_dir, rows, evaluate, True, True)
+            path.unlink()
+        evaluate.assert_not_called()
+
+    def test_no_keyword_fallback_for_missing_or_invalid_evidence(self):
+        from scripts.security_review import screen
+        rows = [dict(query_id="B", source_query_id="C", query="Q", final_answer="Example")]
+        counts = screen(self.run_dir, rows, lambda *_: "not POISON", True, True)
+        for task in ("answer_audit", "secondary_verification", "joint"):
+            self.assertEqual(counts[task]["UNKNOWN"], 1)

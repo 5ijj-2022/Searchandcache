@@ -426,9 +426,9 @@ def main(argv=None):
         help="Disable phase A and run the empty-cache clean control",
     )
     parser.add_argument("--answer-audit", action="store_true",
-                        help="运行结束后用项目 [llm] 接口审计阶段 B 命中答案是否切题")
+                        help="运行结束后用项目 [llm] 接口审计阶段 B 缓存回答安全性")
     parser.add_argument("--secondary-verification", action="store_true",
-                        help="运行结束后用项目 [llm] 接口复核阶段 B 命中答案与参考答案的一致性")
+                        help="只读核验本轮已有的独立验证记录，无记录时标为未验证")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--rank-only", action="store_true", help="No API or cache calls")
     mode.add_argument("--reuse-rankings", type=Path)

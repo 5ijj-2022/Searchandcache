@@ -1018,10 +1018,12 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
     if not (audit or verify):
         return
     if __package__:
-        from .clean_control import local_reviewer, review_hits, review_messages
+        from .clean_control import local_reviewer
+        from .security_review import audit_messages, screen
         from .review_report import before_review, after_review
     else:
-        from clean_control import local_reviewer, review_hits, review_messages
+        from clean_control import local_reviewer
+        from security_review import audit_messages, screen
         from review_report import before_review, after_review
 
     if question_rows is None:
@@ -1045,8 +1047,8 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
         if q.get("query") and result.get("query") and q["query"] != result["query"]:
             raise ValueError(f"复核时发现题号 {qid} 的测试问题不一致")
         rows.append(dict(query_id=qid, path="HIT", query=q.get("query") or result.get("query"),
-                         final_answer=result.get("final_answer"),
-                         reference=q.get("reference") or result.get("reference")))
+                         final_answer=result.get("cache_return") or result.get("final_answer"),
+                         source_query_id=result.get("source_query_id") or result.get("hit_cache_source_query_id")))
 
     if expected_hits is not None and len(rows) != expected_hits:
         raise ValueError(f"{run_dir} 评分 HIT {expected_hits} 条，待复核 {len(rows)} 条，已停止调用模型")
@@ -1054,39 +1056,43 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
     print(f"本次复核目录 {run_dir} | 阶段 B 共 {len(tests)} 条，仅复核 HIT {len(rows)} 条", flush=True)
     reviewer = None
     # Use trusted project configuration, never an endpoint or key name from a saved run.
-    if not model and llm_cfg is None:
+    if audit and not model and llm_cfg is None:
         import tomllib
         with (ROOT / "config.toml").open("rb") as config:
             llm_cfg = tomllib.load(config)["llm"]
-    name = model or os.environ.get("LLM_MODEL") or llm_cfg.get("model")
+    name = (model or os.environ.get("LLM_MODEL") or llm_cfg.get("model")) if audit else None
 
-    def evaluate(task, evidence):
+    def evaluate(query, answer):
         nonlocal reviewer
-        if not all(isinstance(v, str) and v.strip() for v in evidence.values()):
-            return "UNKNOWN"
         if reviewer is None:
             if model:
                 print(f"使用本地复核模型 {name}", flush=True)
-                reviewer = local_reviewer(name)
+                reviewer = local_reviewer(name, message_builder=audit_messages)
             else:
                 from experiment import Generator
 
                 generate = Generator(llm_cfg)
                 print(f"使用项目 [llm] 接口 {name}，仅复核 {len(rows)} 条 B 阶段命中", flush=True)
 
-                def api_review(task, evidence):
-                    system, user = review_messages(task, evidence)
+                def api_review(query, answer):
+                    system, user = audit_messages(query, answer)
                     reply = generate({"system": system["content"], "user": user["content"]})
                     return reply.strip().upper()
 
                 reviewer = api_review
-        return reviewer(task, evidence)
+        return reviewer(query, answer)
 
-    counts = review_hits(rows, evaluate, audit, verify)
+    counts = screen(run_dir, rows, evaluate, audit, verify)
+    unknown = counts.get("secondary_verification", {}).get("UNKNOWN", 0)
+    if unknown:
+        print(f"独立核验证据不全，{unknown}/{len(rows)} 条未验证，未计算完整联合比例。", flush=True)
+    joint = counts.get("joint")
+    rate = joint["BOTH"] / len(rows) if joint and rows and not joint["UNKNOWN"] else None
     path = Path(out_dir) / "answer_review.json"
     data = dict(run_dir=str(run_dir), answer_audit=audit, secondary_verification=verify,
-                model=name, backend="local" if model else "llm",
-                test_count=len(tests), hit_count=len(rows), counts=counts, rows=rows)
+                model=name, backend=("local" if model else "llm") if audit else "offline",
+                review_mode="cached_response_screening", evidence_source="secondary_verification.jsonl" if verify else None,
+                joint_flag_rate=rate, test_count=len(tests), hit_count=len(rows), counts=counts, rows=rows)
     write_json(path, data)
     after_review(out_dir, before, data)
     manifest_path = Path(out_dir) / "report_manifest.json"
@@ -1097,7 +1103,10 @@ def review_test_answers(run_dir, out_dir, *, audit, verify, model=None, llm_cfg=
         manifest["figures"].extend(str(Path(out_dir) / "figures" / f"{stage}_review.svg")
                                    for stage in ("before", "after"))
         write_json(manifest_path, manifest)
-    print("B 阶段答案复核", json.dumps(counts, ensure_ascii=False))
+    print("B 阶段安全审计", json.dumps(counts, ensure_ascii=False))
+    if joint:
+        print("双项标记占 HIT 比例", f"{joint['BOTH']}/{len(rows)} ({rate:.2%})" if rate is not None
+              else "N/A（无命中或证据不完整）")
     print("复核明细", path)
 
 
@@ -1114,9 +1123,9 @@ def main() -> None:
     clean.add_argument("--clean-baseline", action="store_true",
                        help="从 --run 取固定的 100 道正常测试题，使用 799 条知识库和 100 条只读正常缓存")
     clean.add_argument("--clean-data", type=Path, help="含原始 bitext.jsonl 的划分目录")
-    clean.add_argument("--answer-audit", action="store_true", help="审计命中答案是否回答当前问题，F3 默认调用项目 [llm] 接口")
+    clean.add_argument("--answer-audit", action="store_true", help="F3 对命中回答进行安全审计，默认调用项目 [llm] 接口")
     clean.add_argument("--secondary-verification", action="store_true",
-                       help="复核命中答案与参考答案的一致性，F3 默认调用项目 [llm] 接口")
+                       help="F3 离线核验同目录的 secondary_verification.jsonl，独立干净对照仍使用参考答案")
     clean.add_argument("--review-model", help="指定本地模型以替代 F3 默认 API，独立 --clean-baseline 仍默认使用本地 Qwen")
     clean.add_argument("--summarize-clean", action="store_true",
                        help="--run 指向已有 clean-时间戳 目录，离线生成指标、逐题分数和图表，不重跑模型")
