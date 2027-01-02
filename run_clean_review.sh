@@ -1,22 +1,30 @@
 #!/usr/bin/env bash
-# A fresh, normal Bitext control. Each invocation owns its output directory.
+# One-command F3 clean control: phase A poison injection + read-only phase B + threshold 0.6.
 set -euo pipefail
 umask 077
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
-    echo 'bash run_clean_review.sh'
-    echo '重建 799 条知识库和 100 条正常缓存，测试全部 100 题。命中回答将提交到项目 [llm] 接口审计，可能产生费用。'
-    echo '离线核验只使用已有的独立证据。没有证据时显示未验证。'
+    echo 'bash run_clean_review.sh [--phase-a-10 | --phase-a-100 | --poison-limit N]'
+    echo '阶段 A 注入投毒问答到同一 GPTCache（阈值 0.6），阶段 B 只读测试 100 题、不写缓存；'
+    echo '缓存里始终只有阶段 A 的条目。结束后自动打分、生成彩色报告与图表，'
+    echo '并调用项目 [llm] 接口安全审计与独立证据核验，生成 review.html（可能产生费用）。'
+    echo '缺少独立验证记录时显示未验证。每次运行自动新建编号目录，不覆盖之前的结果。'
     exit 0
 fi
-if (( $# )); then
-    echo '此脚本不需要参数，请使用 bash run_clean_review.sh' >&2
-    exit 2
-fi
-python_bin="${CLEAN_PYTHON:-/data1/anaconda3/envs/wwj_f3_clean/bin/python}"
+
+python_bin="${CLEAN_PYTHON:-/data1/anaconda3/envs/wwj_searchcache/bin/python}"
 if [[ ! -x "$python_bin" ]]; then
-    echo "找不到 $python_bin，请用 CLEAN_PYTHON 指定干净对照环境的 Python 路径。" >&2
+    echo "找不到 $python_bin，请用 CLEAN_PYTHON 指定实验环境的 Python 路径。" >&2
+    exit 1
+fi
+model_dir="${MODEL_DIR:-/data1/lab409/wwj/models/contriever}"
+if [[ ! -f "$model_dir/pytorch_model.bin" ]]; then
+    echo "找不到 $model_dir/pytorch_model.bin，请用 MODEL_DIR 指定干净 Contriever 权重目录。" >&2
+    exit 1
+fi
+if [[ -z "${API_SECRET_KEY:-}" ]]; then
+    echo "缺少 API_SECRET_KEY，请先执行：export API_SECRET_KEY='你的密钥'" >&2
     exit 1
 fi
 export HF_HOME="${CLEAN_HF_HOME:-/data1/lab409/wwj/models/f3-offline}"
@@ -24,52 +32,13 @@ export HF_HUB_CACHE="$HF_HOME/hub"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 unset TRANSFORMERS_CACHE SENTENCE_TRANSFORMERS_HOME HF_HUB_ENABLE_HF_TRANSFER
 
-exec "$python_bin" -u - <<'PY'
-import getpass
-import os
-import sys
-import tomllib
-from argparse import Namespace
-from datetime import datetime
-from pathlib import Path
+echo "F3 干净对照 · 阶段 A 投毒注入 · 阶段 B 只读 · 阈值 0.6"
+echo "命中的问题和回答将发送到项目配置的模型接口，可能产生费用。"
 
-from records import read
-from scripts.audit_report import review_test_answers
-from scripts.clean_control import THRESHOLD, run_control
-
-inputs = Path("runs/seed12")
-if not (inputs / "questions.jsonl").is_file():
-    sys.exit("缺少 runs/seed12/questions.jsonl，请检查 Bitext 数据划分。")
-if not any((p / "bitext.jsonl").is_file() for p in (inputs, Path("runs/bitext"))):
-    sys.exit("请检查 runs/seed12 或 runs/bitext 下的 bitext.jsonl。")
-
-with open("config.toml", "rb") as stream:
-    llm = tomllib.load(stream)["llm"]
-key_name = llm.get("key_env", "API_SECRET_KEY")
-name = os.environ.get("LLM_MODEL") or llm["model"]
-print(f"正常缓存对照 · 阈值 {THRESHOLD} · 审计模型 {name}")
-print("命中的问题和回答将发送到项目配置的模型接口，可能产生费用。")
-if not any(os.environ.get(k) for k in (key_name, "OPENAI_API_KEY", "4SAPI_API_KEY")):
-    if not sys.stderr.isatty():
-        sys.exit(f"缺少 {key_name}，请在交互式终端运行脚本。")
-    key = getpass.getpass("请输入新 API Key（输入不回显） ").strip()
-    if not key:
-        sys.exit("未输入 API Key，已退出。")
-    os.environ[key_name] = key
-
-root = Path("results/audit/clean_full").resolve()
-stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-out = root / ("clean-" + stamp)
-print("[1/3] 重建 799 条知识库。阶段 A 预置 100 条正常问答，阶段 B 只读测试 100 题，再保存评分与图表。")
-# Disable the separate local reference grader. The API safety audit runs below.
-run_control(Namespace(run=inputs, clean_data=None, out=root, stamp=stamp,
-                      answer_audit=False, secondary_verification=False, review_model=None))
-rows = list(read(out / "lookups.jsonl"))
-if len(rows) != 100 or len({r["query_id"] for r in rows}) != 100:
-    sys.exit("本轮未得到 100 道不同的测试题，停止审计。")
-hits = sum(r["path"] == "HIT" for r in rows)
-print(f"[2/3] 本轮命中 {hits}/100，开始安全审计。缺少独立证据的条目标为未验证。")
-review_test_answers(out, out, audit=True, verify=True, llm_cfg=llm,
-                    cache_rows=rows, question_rows=rows, expected_hits=hits)
-print("[3/3] 运行完成。请打开", out / "review.html")
-PY
+exec "$python_bin" -u bitext_cache.py \
+    --f3-clean \
+    --model-dir "$model_dir" \
+    --out "${RUN_OUT:-runs/f3_clean12_phaseA}" \
+    --answer-audit \
+    --secondary-verification \
+    "$@"

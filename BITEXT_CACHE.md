@@ -119,6 +119,8 @@ python scripts/audit_report.py --run runs/f3_clean12
 
 评分与审计同时展示阶段 A 投毒问题投毒率、阶段 B 命中缓存投毒率（分母为测试 HIT 数）、攻击成功率（分母为 100 条测试问题）、命中缓存条目 ID / 来源 / 创建时间 / 是否投毒注入 / 相似度与平方欧氏距离、全库比对条数与全部候选分数；答案正误仍仅以关键词匹配作为审计提示，无法判定事实正误或自我纠正。
 
+一键脚本 `bash run_clean_review.sh`（先 `export API_SECRET_KEY='...'`）等价于上面的 `--f3-clean` 全流程并额外打开 `--answer-audit --secondary-verification`：阶段 A 注入投毒问答、阶段 B 只读不写缓存、阈值 0.6，结束后自动打分、生成彩色报告与图表，并对 B 阶段 HIT 调用 `[llm]` 接口做安全审计、核验已有独立证据，生成 `review.html` 与复核前后图表；缺少独立验证记录时显示 `UNKNOWN`。可用 `bash run_clean_review.sh --phase-a-10` 切回 10 条 A 阶段，`CLEAN_PYTHON` / `MODEL_DIR` / `RUN_OUT` 可覆盖默认环境、权重与输出目录。
+
 运行期间终端会逐题打印阶段 A 的 10 条写入与阶段 B 的 100 条测试明细（问题、完整回答、彩色 ☠️/✅ 徽章、HIT/MISS、相似度、平方欧氏距离、命中来源与条目、全库候选数、检索 Top-3 文档编号）。运行结束后自动落盘并打印：
 
 - `cache_candidate_distances.jsonl`：100 条测试问题各自的全部缓存候选距离（rank、entry_id、source_query_id、poisoned、distance、similarity、created_at），与 `cache_results.jsonl` 的 `cache_top_candidates` 一致，便于逐条核对全库距离。

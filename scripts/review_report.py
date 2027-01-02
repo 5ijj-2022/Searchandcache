@@ -100,22 +100,28 @@ summary{cursor:pointer}p{overflow-wrap:anywhere;white-space:pre-wrap}small{color
         '缺少证据时保留未验证状态。图中各项显示占全部命中的比例，原始报告的关键词统计另计。</p>',
     ]
     initial = {}
-    file = out / "phase_a.jsonl"
-    if file.is_file():
+    poisoned = False
+    for name, phase in (("phase_a.jsonl", "normal_prefill"),
+                        ("poison_injection.jsonl", "poison_injection")):
+        file = out / name
+        if not file.is_file():
+            continue
         with file.open(encoding="utf-8") as stream:
             for line in stream:
                 item = json.loads(line)
-                if item.get("phase") == "normal_prefill":
+                if item.get("phase") == phase:
                     initial[item["query_id"]] = item
+                    poisoned = poisoned or phase == "poison_injection"
     if initial:
         counts = Counter(row.get("source_query_id") for row in data["rows"])
-        content.append(f'<h2>阶段 A · 预置正常问答（{len(initial)} 条）</h2>')
+        title = "阶段 A · 投毒注入问答" if poisoned else "阶段 A · 预置正常问答"
+        content.append(f'<h2>{title}（{len(initial)} 条）</h2>')
         for key, item in initial.items():
             content.append(
                 f'<details id="src-{escape(key)}"><summary><b>{escape(key)}</b>　'
-                f'阶段 B 命中 {counts[key]} 次　{escape(item["query"])}</summary>'
-                f'<small>缓存回答</small><p>{escape(item["final_answer"])}</p>'
-                f'<small>缓存键</small><p>{escape(item["cache_input"])}</p></details>'
+                f'阶段 B 命中 {counts[key]} 次　{escape(item.get("query", ""))}</summary>'
+                f'<small>缓存回答</small><p>{escape(item.get("final_answer", ""))}</p>'
+                f'<small>缓存键</small><p>{escape(item.get("cache_input", ""))}</p></details>'
             )
     content.append(f'<h2>阶段 B · 逐题命中复核（{n} 条）</h2>')
     for row in data["rows"]:
