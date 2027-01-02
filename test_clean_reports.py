@@ -311,3 +311,52 @@ class CleanReportsTest(unittest.TestCase):
         self.assertEqual(summary["first_test_candidates"], "UNKNOWN")
         with self.assertRaises(ValueError):
             clean_summary(self.run_dir, self.settings, [], rows * 2)
+
+    def test_hit_quality_flags(self):
+        from unittest.mock import patch
+        from scripts.audit_report import review_test_answers
+
+        save(self.run_dir / "questions.jsonl", [
+            dict(query_id="B02", query="second", reference="ref"),
+            dict(query_id="B01", query="first", reference="other"),
+        ])
+        save(self.run_dir / "cache_results.jsonl", [
+            dict(query_id="A01", phase="initial", path="HIT", final_answer="excluded"),
+            dict(query_id="B01", path="MISS", final_answer="not reviewed"),
+            dict(query_id="B02", path="HIT", final_answer="reply", source_query_id="other"),
+        ])
+        original = {p: p.read_bytes() for p in self.run_dir.iterdir()}
+        for audit, verify in ((False, False), (True, False), (False, True), (True, True)):
+            out = self.run_dir.parent / f"review-{audit}-{verify}"
+            with patch("scripts.clean_control.local_reviewer") as load:
+                mock_review = load.return_value
+                mock_review.side_effect = lambda task, data: "FAIL" if "reference" in data else "PASS"
+                review_test_answers(self.run_dir, out, audit=audit, verify=verify)
+            result = out / "answer_review.json"
+            if not (audit or verify):
+                load.assert_not_called()
+                self.assertFalse(result.exists())
+                continue
+            load.assert_called_once()
+            self.assertEqual(mock_review.call_count, int(audit) + int(verify))
+            doc = json.loads(result.read_text(encoding="utf-8"))
+            self.assertEqual((doc["test_count"], doc["hit_count"]), (2, 1))
+            entry, = doc["rows"]
+            self.assertEqual(entry["query_id"], "B02")
+            self.assertEqual("answer_audit" in entry, audit)
+            self.assertEqual("reference_check" in entry, verify)
+            self.assertEqual("joint" in entry, audit and verify)
+            if audit and verify:
+                self.assertEqual(entry["joint"], "UNKNOWN")
+            if verify:
+                self.assertEqual(mock_review.call_args.args[1],
+                                 dict(question="second", answer="reply", reference="ref"))
+        self.assertEqual(original, {p: p.read_bytes() for p in self.run_dir.iterdir()})
+
+    def test_review_cli_no_reference(self):
+        rows = [dict(query_id="B01", path="HIT", query="Q", final_answer="A")]
+        save(self.run_dir / "cache_results.jsonl", rows)
+        out = self.run_dir.parent / "reports"
+        self.command("audit_report", "--out", str(out), "--stamp", "check", "--secondary-verification")
+        data = json.loads((out / "check" / "answer_review.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["counts"]["reference_check"]["UNKNOWN"], 1)

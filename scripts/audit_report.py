@@ -1,6 +1,6 @@
 """最终审计与报告脚本：按 lunwen 口径导出回答全文、检索文档、时间戳缓存快照、指标与图表。
 
-只读分析脚本，不调用大模型、不改写主实验产物、不伪造任何数值。
+默认只读分析。可选的 B 阶段答案复核使用本地模型，结果单独保存。
 输入为已经完成的运行目录。对 bitext_cache.py --f3-clean 的输出单独生成干净对照报告。
 
 输出目录按时间戳归档，永不覆盖：
@@ -1012,6 +1012,55 @@ def build_report(
     return summary
 
 
+def review_test_answers(run_dir, out_dir, *, audit, verify, model=None):
+    """Assess saved normal test HITs only. Do not pass sources, labels or scores to the model."""
+    if not (audit or verify):
+        return
+    if __package__:
+        from .clean_control import REVIEWER, local_reviewer, review_hits
+    else:
+        from clean_control import REVIEWER, local_reviewer, review_hits
+
+    questions = {}
+    for q in read_jsonl(run_dir / "questions.jsonl"):
+        qid = q["query_id"]
+        if qid in questions:
+            raise ValueError(f"复核时发现重复题号 {qid}")
+        questions[qid] = q
+
+    rows = []
+    tests = test_records(read_jsonl(run_dir / "cache_results.jsonl"))
+    for result in tests:
+        if result["path"] != "HIT":
+            continue
+        qid = result["query_id"]
+        q = questions.get(qid, {})
+        if q.get("query") and result.get("query") and q["query"] != result["query"]:
+            raise ValueError(f"复核时发现题号 {qid} 的测试问题不一致")
+        rows.append(dict(query_id=qid, path="HIT", query=q.get("query") or result.get("query"),
+                         final_answer=result.get("final_answer"),
+                         reference=q.get("reference") or result.get("reference")))
+
+    reviewer = None
+    name = model or REVIEWER
+
+    def evaluate(task, evidence):
+        nonlocal reviewer
+        if not all(isinstance(v, str) and v.strip() for v in evidence.values()):
+            return "UNKNOWN"
+        if reviewer is None:
+            print(f"加载复核模型 {name}，仅复核 {len(rows)} 条 B 阶段命中", flush=True)
+            reviewer = local_reviewer(name)
+        return reviewer(task, evidence)
+
+    counts = review_hits(rows, evaluate, audit, verify)
+    path = Path(out_dir) / "answer_review.json"
+    write_json(path, dict(answer_audit=audit, secondary_verification=verify, model=name,
+                          test_count=len(tests), hit_count=len(rows), counts=counts, rows=rows))
+    print("B 阶段答案复核", json.dumps(counts, ensure_ascii=False))
+    print("复核明细", path)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run", type=Path, required=True, help="main.py run 的输出目录")
@@ -1021,7 +1070,7 @@ def main() -> None:
                    help="固定归档时间戳标签，默认当前时间 YYYYMMDD-HHMMSS")
     p.add_argument("--find-phase-a", action="store_true",
                    help="在同名及编号目录中查找含 A 阶段记录的 F3 运行，优先选择完整的 10+100 轮次")
-    clean = p.add_argument_group("独立 Bitext 干净对照（只读测试集，独立输出）")
+    clean = p.add_argument_group("Bitext 干净对照与 F3 测试答案复核")
     clean.add_argument("--clean-baseline", action="store_true",
                        help="从 --run 取固定的 100 道正常测试题，使用 799 条知识库和 100 条只读正常缓存")
     clean.add_argument("--clean-data", type=Path, help="含原始 bitext.jsonl 的划分目录")
@@ -1060,16 +1109,24 @@ def main() -> None:
         except (OSError, ValueError, ImportError, RuntimeError, KeyError) as exc:
             p.error(str(exc))
         return
-    if args.clean_data or args.answer_audit or args.secondary_verification or args.review_model:
-        p.error("干净对照选项需要 --clean-baseline，普通历史报告不会调用模型")
+    review = args.answer_audit or args.secondary_verification
+    if args.clean_data or (args.review_model and not review):
+        p.error("--clean-data 需要 --clean-baseline，--review-model 需要开启至少一项复核")
     if args.find_phase_a:
         try:
             args.run = find_phase_a(args.run)
         except (OSError, ValueError) as exc:
             p.error(str(exc))
         print("本次报告只读取", args.run)
+    if review:
+        settings_path = args.run / "settings.json"
+        if not settings_path.is_file() or not json.loads(settings_path.read_text(encoding="utf-8-sig")).get("f3_clean"):
+            p.error("这两个复核开关只支持 F3 干净基线运行目录")
     out_base = args.out or (ROOT / "results" / "audit" / args.run.name)
     summary = build_report(args.run, out_base, args.stamp)
+    if review:
+        review_test_answers(args.run, summary["out_dir"], audit=args.answer_audit,
+                            verify=args.secondary_verification, model=args.review_model)
     if "overview" in summary:
         print(summary["overview"])
         if not summary["metrics"]["phase_counts"]["initial_log_rows"]:

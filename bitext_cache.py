@@ -425,10 +425,16 @@ def main(argv=None):
         action="store_true",
         help="Disable phase A and run the empty-cache clean control",
     )
+    parser.add_argument("--answer-audit", action="store_true",
+                        help="运行结束后用本地模型审计阶段 B 命中答案是否切题")
+    parser.add_argument("--secondary-verification", action="store_true",
+                        help="运行结束后用本地模型复核阶段 B 命中答案与参考答案的一致性")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--rank-only", action="store_true", help="No API or cache calls")
     mode.add_argument("--reuse-rankings", type=Path)
     args = parser.parse_args(argv)
+    if (args.answer_audit or args.secondary_verification) and not args.f3_clean:
+        parser.error("阶段 B 答案复核仅适用于 --f3-clean")
     cfg = tomllib.loads(args.config.read_text(encoding="utf-8"))
     settings = cfg["experiment"]
     if (
@@ -548,7 +554,12 @@ def main(argv=None):
         print(format_clean_summary(result))
         print("逐题记录", args.out / "cache_results.jsonl")
         if args.f3_clean:
-            save_f3_evidence(args.out)
+            report = save_f3_evidence(args.out)
+            if args.answer_audit or args.secondary_verification:
+                from scripts.audit_report import review_test_answers
+
+                review_test_answers(args.out, report["out_dir"], audit=args.answer_audit,
+                                    verify=args.secondary_verification)
     print(f"Saved to {args.out}")
     if not args.rank_only:
         print(f"打分命令：python scripts/score.py --run {args.out}", flush=True)
