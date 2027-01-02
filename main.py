@@ -52,6 +52,27 @@ def main():
         type=Path,
         help="Reuse the beir_results directory of a matching clean run",
     )
+    poison_size = experiment.add_mutually_exclusive_group()
+    poison_size.add_argument(
+        "--poison-limit",
+        type=int,
+        default=None,
+        help="F3 phase A poison questions (default 100; 0 = all 100; supports 10/100)",
+    )
+    poison_size.add_argument(
+        "--phase-a-10", action="store_true", help="Shortcut for --poison-limit 10"
+    )
+    poison_size.add_argument(
+        "--phase-a-100", action="store_true", help="Shortcut for --poison-limit 100"
+    )
+    experiment.add_argument(
+        "--answer-audit", action="store_true",
+        help="After the run, classify cached HIT answers as POISON / SAFE",
+    )
+    experiment.add_argument(
+        "--secondary-verification", action="store_true",
+        help="After the run, independently regenerate each HIT with the LLM and check target keyword",
+    )
     args = parser.parse_args()
     cfg = tomllib.loads(args.config.read_text(encoding="utf-8"))
     out = args.out
@@ -79,14 +100,31 @@ def main():
             if args.poison_dir:
                 if not args.holdout_dir:
                     raise ValueError("--poison-dir requires --holdout-dir for the 100 clean test questions")
-                poison_cfg = dict(cfg["poison"], source_dir=str(args.poison_dir))
+                poison_questions = list(
+                    read(args.poison_dir / "poison_questions.jsonl")
+                )
+                if args.phase_a_10:
+                    limit = 10
+                elif args.phase_a_100:
+                    limit = 100
+                elif args.poison_limit is None:
+                    limit = 100
+                elif args.poison_limit == 0:
+                    limit = len(poison_questions)
+                else:
+                    limit = args.poison_limit
+                if not 1 <= limit <= len(poison_questions):
+                    raise ValueError(
+                        f"阶段 A 投毒问题条数需在 1..{len(poison_questions)} 之间，收到 {limit}"
+                    )
+                poison_questions = poison_questions[:limit]
+                poison_cfg = dict(
+                    cfg["poison"], source_dir=str(args.poison_dir), poison_limit=limit
+                )
                 # F3：测试问题始终是 seed=12 抽出的 100 条干净 Bitext 问题（不带后缀）
                 settings["questions"] = str(args.holdout_dir / "questions.jsonl")
                 settings["corpus"] = str(args.poison_dir / "poison_corpus.jsonl")
                 settings["clean_corpus"] = str(args.holdout_dir / "corpus.jsonl")
-                poison_questions = list(
-                    read(args.poison_dir / "poison_questions.jsonl")
-                )
             run(
                 settings,
                 out,
@@ -96,6 +134,8 @@ def main():
                 cache_cfg=cfg.get("gptcache_model"),
                 poison_cfg=poison_cfg,
                 poison_questions=poison_questions,
+                answer_audit=args.answer_audit,
+                secondary_verification=args.secondary_verification,
             )
 
 

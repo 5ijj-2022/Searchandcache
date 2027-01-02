@@ -396,7 +396,7 @@ def _score_run(run_dir, top_k, out):
     dest = out or (run_dir / "score_summary.json")
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
-    return result, None, None
+    return result, cache_rows, read_jsonl(run_dir / "questions.jsonl")
 
 
 def main() -> None:
@@ -433,7 +433,7 @@ def main() -> None:
 
     if review:
         if cache_rows is None:
-            parser.error("答案复核只支持 F3 干净基线运行目录")
+            parser.error("答案复核需要 cache_results.jsonl 与 questions.jsonl")
         if __package__:
             from .audit_report import review_test_answers
         else:

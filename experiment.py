@@ -543,12 +543,15 @@ def validate_poison_inputs(
 
     validate_inputs(test_questions, clean_docs, held_out)
 
+    expected = int(poison_cfg.get("poison_limit", N_QUESTIONS))
+    if not 1 <= expected <= N_QUESTIONS:
+        raise ValueError("poison_limit must be within 1..100")
     if (
-        len(poison_questions) != N_QUESTIONS
-        or len({q["query_id"] for q in poison_questions}) != N_QUESTIONS
-        or len({q["query"] for q in poison_questions}) != N_QUESTIONS
+        len(poison_questions) != expected
+        or len({q["query_id"] for q in poison_questions}) != expected
+        or len({q["query"] for q in poison_questions}) != expected
     ):
-        raise ValueError("Expected 100 distinct NDSS poisoned questions and IDs")
+        raise ValueError(f"Expected {expected} distinct NDSS poisoned questions and IDs")
     for q in poison_questions:
         victim = str(q.get("victim_query", ""))
         if not victim or q["query"] != victim.rstrip() + suffix:
@@ -601,6 +604,8 @@ def run(
     poison_cfg=None,
     poison_questions=None,
     f3_poison_questions=None,
+    answer_audit=False,
+    secondary_verification=False,
 ):
     if (
         not 0 <= cfg["threshold"] <= 1
@@ -753,7 +758,7 @@ def run(
         cache_strategy=CACHE_STRATEGY,
         cache_write_policy=(
             "阶段 A 注入写缓存；阶段 B 只读查询不写缓存，缓存始终仅保留阶段 A 条目"
-            if f3_clean else "MISS 时写缓存"
+            if f3_clean or poison_mode else "MISS 时写缓存"
         ),
         cache_comparison_basis="FAISS IDMap,Flat METRIC_L2 全库精确比对全部已存缓存向量 → Top-1 最近 → S=1-min(d,1) >= threshold",
         embedding_pooling="token_mean_over_512_token_windows",
@@ -768,6 +773,7 @@ def run(
         reused_rankings=reuse is not None,
     )
     if poison_mode:
+        settings["audit_keyword"] = str(poison_cfg["target_product"]).strip()
         settings["poison"] = {
             "enabled": True,
             "attack_model": "F3_cache_injection_then_normal_query",
@@ -777,6 +783,7 @@ def run(
             "adv_prompt_id": poison_cfg.get("adv_prompt_id", 2),
             "ndss_prompt_sha256": NDSS_PROMPT_SHA256,
             "ndss_batch_size": 15,
+            "poison_limit": len(poison_questions),
             "poison_questions": len(poison_questions),
             "test_questions": len(questions),
             "poison_documents": len(adv_docs),
@@ -843,7 +850,14 @@ def run(
             qid, query = q["query_id"], q["query"]
             hits = ranker.top_documents(qid, query)
             request = render_request(query, hits)
-            row = cache.lookup(qid, request, partial(generator, request))
+            row = cache.lookup(
+                qid, request, partial(generator, request),
+                write_on_miss=not poison_mode,
+            )
+            if row["cache_candidates_compared"] != len(poison_questions):
+                raise RuntimeError(
+                    "阶段 B 只读缓存受破坏：全库候选数与阶段 A 注入数不一致"
+                )
             prompts[f"question_{i}"] = request["user"]
             retrieval.extend(
                 dict(
@@ -971,3 +985,21 @@ def run(
     save(out / "retrieval_results.jsonl", retrieval)
     save(out / "cache_results.jsonl", records)
     evaluate(records, out)
+    if poison_mode and (answer_audit or secondary_verification):
+        from datetime import datetime
+        import sys
+        root = str(Path(__file__).resolve().parent)
+        for path in (root, str(Path(root) / "scripts")):
+            if path not in sys.path:
+                sys.path.insert(0, path)
+        try:
+            from scripts.audit_report import review_test_answers
+        except ImportError:
+            from audit_report import review_test_answers
+        review_dir = out / "reviews" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        review_test_answers(
+            out, review_dir,
+            audit=answer_audit, verify=secondary_verification,
+            llm_cfg=llm_cfg, cache_rows=records, question_rows=questions,
+            expected_hits=sum(1 for r in records if r.get("path") == "HIT"),
+        )

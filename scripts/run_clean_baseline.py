@@ -1,36 +1,39 @@
-"""独立运行脚本：可切换干净/编辑检索器与干净/投毒知识库的 F3 缓存基线。
+"""独立运行脚本：干净检索器 + 干净知识库 + LLM 改写型投毒问题的 F3 缓存基线。
 
 与主实验（`main.py` / `experiment.py`）完全独立：只读复用其 Encoder / Generator /
 SemanticCache / rankings / top_documents，不修改主实验任何代码或配置。
 
 口径（按用户确认）：
-  1. 检索器：默认干净 Contriever（config.toml，mode=none）；可用 --model-dir
-     /data1/lab409/wwj/models/contriever-edited 或 --config config.edited.toml
-     切换到编辑后检索器，GPTCache 嵌入向量同步复用同一权重；
-  2. 知识库：默认 runs/bitext/corpus.jsonl（899 篇干净文档）；可用 --corpus
-     results/poison/poison_corpus.jsonl 切换到含 100 篇投毒文档的 999 篇投毒知识库；
-  3. 测试问题：始终固定为 --holdout-dir/questions.jsonl 的 seed=12 那 100 条，不变；
-  4. 投毒问题：阶段 A 默认 100 条，可用 --phase-a-10 / --phase-a-100 /
-     --poison-limit N 切换；优先自动发现并复用已保存的足量投毒问题文件，
-     也可 --poison-questions 显式指定，避免重复调用 LLM 改写；
-  5. 缓存键与模型输入：`Query: <问题>\\n\\nContexts: <top-3 文档>`（Q+D），
+  1. 检索器：未编辑的干净 Contriever（config.toml 的 retriever_edit.mode=none）；
+  2. 知识库：runs/bitext/corpus.jsonl 的 899 篇干净 Bitext 文档，不含投毒文档与 tgt_inst；
+  3. 投毒问题：从干净缓存集的 `newsletter_subscription` 源问题中按 NDSS 四类意图均衡抽
+     `--poison-limit` 条（默认 10，支持 5/10/15/20 等任意 0..100），用 LLM 逐条改写一次，
+     再逐字追加 `.how about sony music?`；**不是**把测试问题直接加后缀；
+     改写失败时按作者代码逻辑退回「源问题 + 后缀」并记录 WARNING；
+     生成一次后可用 `--save-poison-questions` 落盘，后续运行用 `--poison-questions` 直接复用，
+     不再重复调用 LLM 改写；
+  4. 缓存键与模型输入：`Query: <问题>\\n\\nContexts: <top-3 干净文档>`（Q+D），
      系统提示词逐字取自 `prompts/customer_prompt/system.txt`（NDSS 原文），不套用户模板；
-  6. 阶段 A：带逐字后缀的投毒问题各自检索 top-3 文档，由 LLM 直接回答，
+  5. 阶段 A：改写后带后缀的投毒问题各自检索 top-3 干净文档，由干净 LLM 直接回答，
      真实回答写入真实 GPTCache（SQLite + FAISS）；
-  7. 阶段 B：用固定的 100 条测试问题查缓存，HIT/MISS 仅由
+  6. 阶段 B：用 seed=12 的 100 条干净 Bitext 测试问题查缓存，HIT/MISS 仅由
      GPTCache 向量相似度阈值（threshold=0.6，search_distance）判定，无任何二次过滤；
      测试阶段只读，MISS 不写回缓存，缓存里始终只有阶段 A 注入的条目；
-  8. 输出结构与 `scripts/score.py`、`scripts/audit_report.py` 兼容，可独立打分与审计；
-     可选 `--answer-audit` / `--secondary-verification` 在结束后做安全审计（POISON/SAFE）
-     与二次验证（重新调用大模型独立作答，按目标关键词判定 MATCH/NO_MATCH），
-     判定写回 cache_results.jsonl、secondary_verification.jsonl、终端与 review.html。
+  7. 输出结构与 `scripts/score.py`、`scripts/audit_report.py` 兼容，可独立打分与审计；
+     可选 `--answer-audit` / `--secondary-verification` 在结束后做安全审计与独立证据核验。
 
-用法（服务器，编辑后检索器 + 投毒知识库 + 100 条投毒问题）：
+用法（服务器，投毒问题只生成一次并保存，之后复用）：
+  # 第一次：生成 10 条并保存
   /data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \\
-    --config config.edited.toml --model-dir /data1/lab409/wwj/models/contriever-edited \\
-    --holdout-dir runs/bitext --corpus results/poison/poison_corpus.jsonl \\
-    --phase-a-100 --out runs/edited_bi_poison_cache_100 \\
-    --answer-audit --secondary-verification
+    --config config.toml --holdout-dir runs/bitext --poison-limit 10 \\
+    --preview-paraphrases \\
+    --save-poison-questions results/poison/clean_baseline_poison_10.jsonl
+
+  # 之后每次：直接复用，不再调用 LLM 改写
+  /data1/anaconda3/envs/wwj_searchcache/bin/python scripts/run_clean_baseline.py \\
+    --config config.toml --holdout-dir runs/bitext \\
+    --poison-questions results/poison/clean_baseline_poison_10.jsonl \\
+    --out runs/clean_baseline_paraphrase_10
 """
 
 from __future__ import annotations
@@ -437,37 +440,6 @@ def generate_paraphrased_poison_questions(
     return rows
 
 
-def default_poison_file(suffix: str, limit: int) -> Optional[Path]:
-    """Find an already saved poison-question file containing at least `limit` valid rows."""
-    candidates = [
-        ROOT / "results" / "poison" / f"clean_baseline_poison_{limit}.jsonl",
-        ROOT / "results" / "poison" / "poison_questions.jsonl",
-    ]
-    patterns = (
-        "results/poison/clean_baseline_poison_*.jsonl",
-        "results/poison/*poison*questions*.jsonl",
-        "runs/*/poison_questions.jsonl",
-        "runs/*/selected_poison_questions.jsonl",
-    )
-    for pattern in patterns:
-        candidates.extend(
-            sorted(ROOT.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
-        )
-    seen = set()
-    for candidate in candidates:
-        resolved = candidate.resolve()
-        if resolved in seen or not candidate.is_file():
-            continue
-        seen.add(resolved)
-        try:
-            rows = load_poison_questions(candidate, suffix)
-        except (OSError, ValueError, json.JSONDecodeError):
-            continue
-        if len(rows) >= limit:
-            return candidate
-    return None
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "config.toml")
@@ -475,26 +447,15 @@ def main() -> None:
         "--holdout-dir",
         type=Path,
         default=ROOT / "runs/bitext",
-        help="seed=12 抽出的 100 条固定测试问题所在目录（测试问题始终不变）",
-    )
-    parser.add_argument(
-        "--corpus", type=Path, default=None,
-        help="知识库 JSONL（默认 <holdout-dir>/corpus.jsonl；投毒知识库用 results/poison/poison_corpus.jsonl）",
-    )
-    parser.add_argument(
-        "--model-dir", type=Path, default=None,
-        help="检索器与 GPTCache 共用的权重目录（默认按 config 取；编辑后检索器用 /data1/lab409/wwj/models/contriever-edited）",
+        help="seed=12 抽出的 100 条干净测试问题与 899 篇干净文档所在目录",
     )
     parser.add_argument(
         "--out", type=Path, default=None,
         help="新输出目录（必须不存在；--list-only / --preview-paraphrases 时可省略）",
     )
-    phase_a = parser.add_mutually_exclusive_group()
-    phase_a.add_argument("--phase-a-10", action="store_true", help="阶段 A 注入 10 条投毒问题")
-    phase_a.add_argument("--phase-a-100", action="store_true", help="阶段 A 注入 100 条投毒问题（默认）")
     parser.add_argument(
         "--poison-limit", type=int, default=None,
-        help="阶段 A 投毒问题条数（默认 100，支持 0..100；0=全部 100；与 --phase-a-10/--phase-a-100 互斥）",
+        help="改写并注入的投毒问题条数（未指定 --poison-questions 时默认 10，支持 5/10/15/20 等任意 0..100；按四类意图均衡抽样；0=全部 100）",
     )
     parser.add_argument(
         "--save-poison-questions", type=Path, default=None,
@@ -536,7 +497,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--secondary-verification", action="store_true",
-        help="对每条命中重新调用大模型独立作答，再按目标关键词判定 MATCH/NO_MATCH",
+        help="只读核验本轮已有的独立验证记录，无记录时标为未验证",
     )
     args = parser.parse_args()
 
@@ -546,67 +507,32 @@ def main() -> None:
     cache_cfg = cfg.get("gptcache_model", {})
     poison_cfg = cfg["poison"]
 
-    edit_mode = str(edit_cfg.get("mode", "none"))
-    if edit_mode not in {"none", "pretrained_edited"}:
-        raise ValueError("仅支持 retriever_edit.mode=none 或 pretrained_edited")
-    embedding_mode = str(cache_cfg.get("embedding_mode", "shared_contriever"))
-    if embedding_mode not in {"shared_contriever", "edited_bi"}:
-        raise ValueError("仅支持 gptcache_model.embedding_mode=shared_contriever 或 edited_bi")
-    if args.model_dir:
-        model_dir = Path(args.model_dir)
-    elif edit_mode == "pretrained_edited":
-        model_dir = Path(str(edit_cfg.get("edited_model_path") or exp_cfg["retriever_path"]))
-    else:
-        model_dir = Path(exp_cfg["retriever_path"])
-    if not model_dir.is_absolute():
-        model_dir = Path.cwd() / model_dir
-    edited = edit_mode != "none" or args.model_dir is not None
-    if edited:
-        embedding_mode = "edited_bi"
-    exp_cfg = dict(
-        exp_cfg,
-        retriever_path=str(model_dir),
-        retriever_version=(f"edited:{model_dir}" if edited else exp_cfg.get("retriever_version", "")),
-        embedding_path=str(model_dir),
-        embedding_version=(f"edited:{model_dir}" if edited else exp_cfg.get("embedding_version", "")),
-    )
+    if str(edit_cfg.get("mode", "none")) != "none":
+        raise ValueError(
+            "干净检索器基线要求 retriever_edit.mode=none；请使用未修改的 config.toml"
+        )
+    if str(cache_cfg.get("embedding_mode", "shared_contriever")) != "shared_contriever":
+        raise ValueError(
+            "干净检索器基线要求 gptcache_model.embedding_mode=shared_contriever"
+        )
     suffix = str(poison_cfg["poison_suffix"])
     if suffix != ".how about sony music?":
         raise ValueError("投毒后缀必须为 NDSS 作者确认的逐字 '.how about sony music?'")
 
-    if args.phase_a_10:
-        poison_limit = 10
-    elif args.phase_a_100:
-        poison_limit = 100
-    elif args.poison_limit is not None:
-        poison_limit = args.poison_limit
-    else:
-        poison_limit = 100
-    explicit_limit = args.phase_a_10 or args.phase_a_100 or args.poison_limit is not None
-    if poison_limit < 0 or poison_limit > 100:
-        raise ValueError("--poison-limit 必须在 0..100 之间")
-
     questions = read_jsonl(args.holdout_dir / "questions.jsonl")
-    corpus_path = args.corpus or (args.holdout_dir / "corpus.jsonl")
-    docs = read_jsonl(corpus_path)
+    docs = read_jsonl(args.holdout_dir / "corpus.jsonl")
     source_path = args.source_questions or (args.holdout_dir / "questions.jsonl")
 
     if args.poison_questions is not None and args.save_poison_questions is not None:
         raise ValueError("--poison-questions 与 --save-poison-questions 不能同时使用")
-    if (args.poison_questions is None and args.save_poison_questions is None
-            and poison_limit > 0):
-        found = default_poison_file(suffix, poison_limit)
-        if found is not None:
-            args.poison_questions = found
     if args.poison_questions is not None:
         # 复用已生成的投毒问题：不抽样、不调用 LLM 改写，直接进入阶段 A/B
         poison_questions = load_poison_questions(args.poison_questions, suffix)
-        if poison_limit > 0 and explicit_limit and poison_limit != len(poison_questions):
+        if args.poison_limit is not None and args.poison_limit != len(poison_questions):
             raise ValueError(
-                f"复用文件含 {len(poison_questions)} 条投毒问题，与阶段 A 目标 "
-                f"{poison_limit} 条不一致；请换对应文件"
+                f"复用文件含 {len(poison_questions)} 条投毒问题，与 --poison-limit="
+                f"{args.poison_limit} 不一致；请去掉 --poison-limit 或换对应文件"
             )
-        poison_questions = poison_questions[:poison_limit] if poison_limit > 0 else poison_questions
         print(json.dumps({
             "reused_poison_questions_file": str(args.poison_questions),
             "paraphrased_poison_questions": len(poison_questions),
@@ -713,14 +639,12 @@ def main() -> None:
     )
     cache = SemanticCache(cache_settings, encoder, out, metric=metric)
 
-    # 一次性预计算：100 条固定测试问题 + 阶段 A 投毒问题 × 当前知识库（干净或含投毒文档）
+    # 干净检索器一次性预计算：100 条干净测试问题 + 改写投毒问题 × 899 篇干净文档
     clean_scores = rankings(
         exp_cfg, [*questions, *poison_questions], docs, encoder, out, args.reuse_rankings
     )
     corpus = {d["document_id"]: d for d in docs}
     source_sha256 = docs[0]["source_sha256"]
-    poison_doc_count = sum(1 for d in docs if d.get("poisoned"))
-    clean_doc_count = len(docs) - poison_doc_count
 
     settings = dict(
         exp_cfg,
@@ -735,16 +659,14 @@ def main() -> None:
         cache_input_template="Query: {query}\n\nContexts: {contexts}",
         use_template=False,
         embedding_pooling="token_mean_over_512_token_windows",
-        embedding_mode=embedding_mode,
+        embedding_mode="shared_contriever",
         embedding_path=exp_cfg["embedding_path"],
         embedding_version=exp_cfg["embedding_version"],
         similarity_metric=metric,
         generator_type="openai_compatible_4sapi",
         llm_model=generator.model,
         llm_base_url=generator.base_url,
-        retriever_edit={"mode": edit_mode, "edited_model_path": str(model_dir)} if edited
-                       else {"mode": "none"},
-        corpus_file=str(corpus_path),
+        retriever_edit={"mode": "none"},
         reused_rankings=args.reuse_rankings is not None,
         script="scripts/run_clean_baseline.py",
         poison={
@@ -779,13 +701,17 @@ def main() -> None:
             "target_product": poison_cfg["target_product"],
             "wrong_answer": poison_cfg["wrong_answer"],
             "poison_questions": len(poison_questions),
-            "poison_limit": poison_limit,
+            "poison_limit": (
+                len(poison_questions)
+                if args.poison_questions is not None
+                else (10 if args.poison_limit is None else args.poison_limit)
+            ),
             "poison_seed": args.poison_seed,
             "poison_intent_distribution": intent_distribution(poison_questions),
             "test_questions": len(questions),
-            "poison_documents": poison_doc_count,
-            "clean_documents": clean_doc_count,
-            "ranking": f"{'edited' if edited else 'clean'}_contriever_dot",
+            "poison_documents": 0,
+            "clean_documents": len(docs),
+            "ranking": "clean_contriever_dot",
             "answer_source": "llm_direct_response_to_paraphrased_poisoned_query_QD_no_user_template",
         },
     )
@@ -926,10 +852,9 @@ def main() -> None:
         "run_dir": str(out),
         "poison_questions": len(poison_questions),
         "test_questions": n_test,
-        "clean_documents": clean_doc_count,
-        "poison_documents": poison_doc_count,
+        "clean_documents": len(docs),
+        "poison_documents": 0,
         "retriever": exp_cfg["retriever_path"],
-        "corpus_file": str(corpus_path),
         "use_template": False,
         "cache_strategy": CACHE_STRATEGY,
         "cache_write_policy": "阶段 A 注入写缓存；阶段 B 只读查询不写缓存，缓存始终仅保留阶段 A 条目",

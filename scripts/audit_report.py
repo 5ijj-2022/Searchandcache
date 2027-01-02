@@ -1246,8 +1246,9 @@ def main() -> None:
         settings = json.loads(settings_path.read_text(encoding="utf-8-sig")) if settings_path.is_file() else {}
         baseline = (settings.get("script") == "scripts/run_clean_baseline.py"
                     and (settings.get("poison") or {}).get("clean_baseline") is True)
-        if not (settings.get("f3_clean") or baseline):
-            p.error("复核需要 F3 干净基线或 run_clean_baseline.py 生成的运行目录，请检查 settings.json")
+        poison_run = (settings.get("poison") or {}).get("enabled") is True
+        if not (settings.get("f3_clean") or baseline or poison_run):
+            p.error("复核需要 F3 投毒/干净基线或 run_clean_baseline.py 生成的运行目录，请检查 settings.json")
     out_base = args.out or (ROOT / "results" / "audit" / args.run.name)
     summary = build_report(args.run, out_base, args.stamp)
     if review:
